@@ -1,19 +1,28 @@
 /**
  * @file MiniPreview.tsx
  * @author Turtle Village
+ * @copyright Copyright (C) 2026 safubuki (Turtle Village)
+ * @license GPL-3.0-or-later
  * @description クリップの調整（移動・拡大）時に、対象クリップのみを個別にプレビュー表示するコンポーネント。パフォーマンスを重視し、メインCanvasとは独立して描画する。
  */
 import React, { useRef, useEffect, useCallback } from 'react';
 import type { MediaItem } from '../../types';
-import { useCanvasStore } from '../../stores/canvasStore';
+import { useCanvasStore, resolveMediaBaseScale } from '../../stores/canvasStore';
+import {
+  normalizeRotation,
+  prepareUniformMediaBlurSource,
+  resolveMediaBlurPixels,
+  resolveRotatedFitDimensions,
+} from '../../utils/canvas';
 
 interface MiniPreviewProps {
   item: MediaItem;
   mediaElement: HTMLVideoElement | HTMLImageElement | null;
 }
 
-const MINI_CANVAS_WIDTH = 96;
-const MINI_CANVAS_HEIGHT = 54;
+// ミニプレビューの枠。向きに合わせて長辺 96 を基準にする（横=96×54 / 縦=54×96）。
+const MINI_CANVAS_LONG = 96;
+const MINI_CANVAS_SHORT = 54;
 
 /**
  * ミニプレビューコンポーネント
@@ -21,6 +30,11 @@ const MINI_CANVAS_HEIGHT = 54;
  */
 const MiniPreview: React.FC<MiniPreviewProps> = ({ item, mediaElement }) => {
   const projectCanvasWidth = useCanvasStore((s) => s.width);
+  const projectCanvasHeight = useCanvasStore((s) => s.height);
+  // 出力の向きに合わせてミニ枠と配置モードを決める（メインプレビューと一致させる）。
+  const isPortrait = projectCanvasHeight > projectCanvasWidth;
+  const miniCanvasWidth = isPortrait ? MINI_CANVAS_SHORT : MINI_CANVAS_LONG;
+  const miniCanvasHeight = isPortrait ? MINI_CANVAS_LONG : MINI_CANVAS_SHORT;
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const animationRef = useRef<number | null>(null);
@@ -50,11 +64,12 @@ const MiniPreview: React.FC<MiniPreviewProps> = ({ item, mediaElement }) => {
     }
 
     // 背景をクリア
+    ctx.filter = 'none';
     ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, MINI_CANVAS_WIDTH, MINI_CANVAS_HEIGHT);
+    ctx.fillRect(0, 0, miniCanvasWidth, miniCanvasHeight);
 
     // スケール比率 (プレビュー枠サイズ / オリジナルサイズ)
-    const previewRatio = MINI_CANVAS_WIDTH / projectCanvasWidth;
+    const previewRatio = miniCanvasWidth / projectCanvasWidth;
 
     // メディアの元サイズを取得
     let elemW = 0;
@@ -70,42 +85,71 @@ const MiniPreview: React.FC<MiniPreviewProps> = ({ item, mediaElement }) => {
     }
 
     if (elemW > 0 && elemH > 0) {
-      // アスペクト比を維持するための基本スケール (object-contain相当)
-      const baseScale = Math.min(MINI_CANVAS_WIDTH / elemW, MINI_CANVAS_HEIGHT / elemH);
+      const rotationDeg = normalizeRotation(currentItem.rotation);
+      // 90/270 度回転では縦横が入れ替わるため fit 計算には回転後寸法を使う（メインプレビューと一致）。
+      const fitDims = resolveRotatedFitDimensions(elemW, elemH, rotationDeg);
+      // 縦(9:16)は cover（縦フレームを埋める）、横(16:9)は contain。メインプレビューと一致させる。
+      const baseScale = resolveMediaBaseScale({
+        canvasWidth: miniCanvasWidth,
+        canvasHeight: miniCanvasHeight,
+        elementWidth: fitDims.width,
+        elementHeight: fitDims.height,
+        mode: isPortrait ? 'cover' : 'contain',
+      });
+      const renderScale = baseScale * currentItem.scale;
+      const blurPixels = resolveMediaBlurPixels(
+        currentItem.blur,
+        miniCanvasWidth,
+        miniCanvasHeight,
+      );
+      const drawSource = blurPixels > 0
+        ? prepareUniformMediaBlurSource(
+            mediaElement,
+            elemW,
+            elemH,
+            blurPixels,
+            renderScale,
+          )
+        : mediaElement;
 
       // トランスフォーム適用
       ctx.save();
+      ctx.filter = 'none';
 
       // 位置計算: プレビュー比率に合わせて縮小
       const userX = currentItem.positionX * previewRatio;
       const userY = currentItem.positionY * previewRatio;
 
-      // 中心基準で移動とスケール
-      ctx.translate(MINI_CANVAS_WIDTH / 2 + userX, MINI_CANVAS_HEIGHT / 2 + userY);
-      ctx.scale(baseScale * currentItem.scale, baseScale * currentItem.scale);
+      // 中心基準で移動・回転・スケール（メインプレビューと同じ順序）
+      ctx.translate(miniCanvasWidth / 2 + userX, miniCanvasHeight / 2 + userY);
+      if (rotationDeg !== 0) {
+        ctx.rotate((rotationDeg * Math.PI) / 180);
+      }
+      ctx.scale(renderScale, renderScale);
 
       // メディアを描画 (中心基準なので -w/2, -h/2)
       try {
         if (currentItem.type === 'video') {
           const video = mediaElement as HTMLVideoElement;
           if (video.readyState >= 2) {
-            ctx.drawImage(video, -elemW / 2, -elemH / 2, elemW, elemH);
+            ctx.drawImage(drawSource, -elemW / 2, -elemH / 2, elemW, elemH);
           }
         } else {
-          ctx.drawImage(mediaElement, -elemW / 2, -elemH / 2, elemW, elemH);
+          ctx.drawImage(drawSource, -elemW / 2, -elemH / 2, elemW, elemH);
         }
       } catch {
         // 描画エラーは無視
       }
 
       ctx.restore();
+      ctx.filter = 'none';
     }
 
     // 境界線を描画（プレビュー範囲を示す）
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
     ctx.lineWidth = 1;
-    ctx.strokeRect(0, 0, MINI_CANVAS_WIDTH, MINI_CANVAS_HEIGHT);
-  }, [mediaElement, projectCanvasWidth]); // itemへの依存を削除
+    ctx.strokeRect(0, 0, miniCanvasWidth, miniCanvasHeight);
+  }, [mediaElement, projectCanvasWidth, miniCanvasWidth, miniCanvasHeight, isPortrait]); // itemへの依存を削除
 
   useEffect(() => {
     itemRef.current = item;
@@ -223,24 +267,32 @@ const MiniPreview: React.FC<MiniPreviewProps> = ({ item, mediaElement }) => {
   //   requestAnimationFrame(() => renderFrame(true));
   // }, [item.scale, item.positionX, item.positionY, renderFrame]);
 
+  // 親（トランスフォームパネル）の先頭に置かれ、間隔は親の space-y-2 が付ける。
+  // 以前はスライダーの下（末尾）だったため mt-2 で間を空けていたが、
+  // 先頭配置では余分な余白になるため外している。
   return (
     <div
       ref={containerRef}
-      className="mt-2 rounded-lg overflow-hidden border border-gray-600"
+      className="rounded-lg overflow-hidden border border-gray-600"
     >
       {/* プレビュー */}
       <div className="relative bg-black">
         <canvas
           ref={canvasRef}
-          width={MINI_CANVAS_WIDTH}
-          height={MINI_CANVAS_HEIGHT}
-          className="block w-full"
+          width={miniCanvasWidth}
+          height={miniCanvasHeight}
+          className={isPortrait ? 'block mx-auto h-32' : 'block w-full'}
         />
 
         {/* トランスフォーム情報オーバーレイ */}
         <div className="absolute bottom-0 left-0 right-0 bg-black/60 px-2 py-1 text-[10px] text-gray-300 flex justify-between">
           <span>Scale: {(item.scale * 100).toFixed(0)}%</span>
-          <span>X: {item.positionX} Y: {item.positionY}</span>
+          {/* 位置は px の生値。中央原点 % への変換で端数が出るため整数へ丸めて表示する
+              （保存値は丸めない。あくまで表示上の見やすさのため） */}
+          <span>
+            {(item.rotation || 0) !== 0 ? `${item.rotation}° ` : ''}
+            X: {Math.round(item.positionX || 0)} Y: {Math.round(item.positionY || 0)}
+          </span>
         </div>
       </div>
     </div>

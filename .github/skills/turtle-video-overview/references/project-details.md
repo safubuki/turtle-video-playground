@@ -29,17 +29,14 @@ React + TypeScript で構築されており、動画・画像のタイムライ�
 turtle-video/
 ├── public/                  # 静的アセット
 ├── src/
-│   ├── app/                 # flavor 判定と App shell
 │   ├── components/          # UIコンポーネント
 │   │   ├── common/          # 共通UI (Toast, ErrorBoundary, MiniPreview)
 │   │   ├── media/           # メディア関連 (ClipItem, CaptionItem, MediaResourceLoader)
 │   │   ├── sections/        # セクション (Clips, BGM, Narration, Caption, Preview)
 │   │   ├── modals/          # モーダル (AI, Settings, SaveLoad, CaptionSettings)
-│   │   ├── turtle-video/    # TurtleVideo 専用 hook / helper
 │   │   ├── Header.tsx       # ヘッダー
 │   │   ├── SwipeProtectedSlider.tsx  # 誤操作防止スライダー
 │   │   └── TurtleVideo.tsx  # メインコンポーネント
-│   ├── flavors/             # platform flavor ごとの runtime 入口
 │   ├── hooks/               # カスタムフック
 │   │   ├── useMediaItems.ts       # メディア管理
 │   │   ├── useAudioTracks.ts      # 音声トラック管理
@@ -54,7 +51,6 @@ turtle-video/
 │   │   ├── audioStore.ts    # BGM/ナレーション状態
 │   │   ├── captionStore.ts  # キャプション状態
 │   │   ├── projectStore.ts  # プロジェクト保存・読み込み
-│   │   ├── projectPersistence.ts  # save/load adapter 注入境界
 │   │   ├── logStore.ts      # ログ管理
 │   │   └── uiStore.ts       # UI状態
 │   ├── utils/               # ユーティリティ
@@ -74,6 +70,7 @@ turtle-video/
 │       ├── media.test.ts
 │       └── stores/          # ストアテスト
 ├── Docs/                    # ドキュメント
+│   └── review/              # Codex向けPRレビュー基準
 ├── scripts/                 # ビルドスクリプト
 ├── spec.md                  # 仕様書 & 実装計画
 ├── version.json             # バージョン管理 + 前回タグからの差分概要
@@ -92,51 +89,69 @@ turtle-video/
 
 ### 2. 動画・画像編集
 - トリミング（開始・終了位置）
+- プレビュー現在位置から開始点・終了点を設定（再トリミングも現在の有効区間基準）
+- プロジェクト全体のサムネイル（ポスター）をプレビューで自動/手動設定（合成後タイムライン基準）
+  - 書き出し時に MP4 の cover art（`covr`）埋め込み + 先頭キーフレーム差し替え（標準手法）。**ユーザー実機でエクスプローラー等の動画サムネ表示を成功確認済み**（13-146）
+  - 設定後は再書き出しが必要
+- クリップ一覧の小サムネは動画ごと自動（有効開始+0.2秒）
 - ボリューム調整、ミュート
 - フェードイン/アウト（映像・音声）
 - スケール調整（0.5倍〜3.0倍）、位置調整（X/Y）
+- 90度回転（クリップ単位・画像/動画共通。ボタンで 0→90→180→270→0 巡回。縦横入れ替えに対応）
+- ぼかし調整（クリップ単位・画像/動画共通。0〜30pxのスライダー、0はぼかしなし。プレビュー/書き出しの解像度へ比例反映）
 - 画像の表示時間設定（0.5秒〜60秒）
 
 ### 3. BGM・ナレーション
 - 音声ファイルのアップロード
 - 開始位置（頭出し）、開始タイミング（遅延）
 - ボリューム調整、フェードイン/アウト
+- 動画尺が変わると BGM の有効再生区間を自動調整（既定 ON・OFF 可。設定区間は保持。尺が戻れば復元。無効 BGM は UI で明示）
+- ナレーションのトリミング設定で音量波形を静的表示（Android/PC）。トリム開始/終了を⇔カーソルで可視化し、無音区間（文の区切り）を自動検出してタップで開始/終了へ反映
 
 ### 4. AIナレーション（Gemini API）
 - テーマからスクリプト自動生成
 - テキスト→音声合成（TTS）
 - 5種類のAIボイス選択（Aoede, Kore, Puck, Fenrir, Charon）
+- 長文原稿の入力中は、縦長の入力欄を確保しつつ、入力欄起点の下スワイプでモーダルが誤って閉じにくいよう保護
+- オフラインモード中は AI ナレーション入口と Gemini 通信を止め、設定から OFF に戻す案内を表示
+- オフラインモード中は AI 追加/編集ボタンを disabled にし、既存ナレーションの移動・削除・保存はそのまま使える
 
 ### 5. キャプション
 - テキスト字幕の追加・編集
-- スタイル設定（文字サイズ、表示位置）
+- スタイル設定（文字サイズ、字体、縁幅、縁色、文字本体色、表示位置、ぼかし）。縁幅はスライダーと数値入力、色はカラーピッカーと16進数入力に対応
+- カードごとの個別設定でも文字サイズ、字体、縁幅、縁色、文字本体色、表示位置、ぼかし、フェードを上書き可能。未変更の項目は一括設定を継承
+- 新規プロジェクトの既定は黒い縁（キャプション 4px / タイトル 5px）・白い文字本体
 - タイムライン上の開始/終了時間設定
+- 対象範囲の先頭をプレビュー現在位置へ合わせる一括移動と、秒数指定による前後の微調整（キャプションのみ）
+- 動画タイトル（Issue #211）: キャプションとは**別管理**の 1 件だけの設定。キャプションセクション先頭の「タイトル」アコーディオン（初期状態は閉じている）から設定する
+  - 既定は中央・通常キャプションより大きい文字（148px @1080p）、表示 0〜4 秒、開始フェード OFF・終了フェード 1 秒
+  - 開始/終了はキャプションカードと同じスライダー + 数値入力で設定し、「プレビュー位置を反映: [開始][終了]」で現在位置を取り込める
+  - 見た目は「スタイル設定」アコーディオンにまとまっており、サイズ（小/中/大/特大 + カスタム）・字体（その他▾ / PC の全フォント読み込み対応）・位置（上/中央/下 + XY カスタム）・縁の幅と色・文字色・背景の帯（色/濃さ/角丸）を調整できる。サイズと字体はキャプションと同じ UI コンポーネントを共有している
+  - キャプション一覧・時分割カード・まとめて入力・タイミング打ち・一括シフトの対象には含まれない
+  - 複数行は同時に全行を中央揃えで表示する（キャプションのような時分割はしない）
+  - 保存・復元はキャプションとは独立したフィールド（`ProjectData.videoTitle`）。旧保存データは既定値で補完される
 
 ### 6. プレビュー & 再生
 - Canvas上でのリアルタイムプレビュー
-- Android standard preview は複数 video timeline で single preview cache video を優先
 - 再生/一時停止/停止、シークバー
 - タブ復帰時の自動リフレッシュ
 - プレビューキャプチャ（現在のフレームをPNG画像として保存）
 
 ### 7. エクスポート
-- standard runtime は WebCodecs + mp4-muxer を中核とした MP4 出力
-- apple-safari runtime は MediaRecorder MP4 を優先し、必要時だけ WebCodecs へフォールバック
-- offline audio pre-render は `shared export pre-render strategy` として共通利用
+- MediaRecorder を使用した動画出力
+- MP4 / WebM 形式対応
+- 出力品質（auto / フルHD / HD）とアスペクト比の向き（16:9 横 / 9:16 縦）を選択可能
+  - 向きは「動画・画像」セクションのタイトルバーのトグルで切替（既定は横）。プロジェクトごとに保存/復元される
+  - 縦モードではプレビュー・クリップカード・エクスポートがすべて 9:16 になり、横素材は縦フレームを埋める（cover・左右カット）配置＋XY/拡大で微調整
 
 ### 8. プロジェクト管理
 - 自動保存（設定可能な間隔）
-- 保存モーダルで自動保存の相対状態・前回保存日時・再始動ボタンを表示
 - 手動保存・読み込み（IndexedDB 2スロット方式）
-- flavor-owned save runtime + shared project persistence adapter によるデータ永続化境界
+- データ永続化
 
 ## 状態管理アーキテクチャ
 
 Zustand を使用し、機能ごとにストアを分離しています。
-
-また、App 入口では `resolveAppFlavor()` により runtime flavor を一度だけ解決し、選択された flavor だけを lazy load する構成へ移行を開始しています。
-
-TurtleVideo 本体では段階的な責務分離も開始しており、tab/page visibility 復帰処理は `src/components/turtle-video/usePreviewVisibilityLifecycle.ts`、seek 制御は `src/components/turtle-video/usePreviewSeekController.ts`、audio node / route refresh / audio-only prime は `src/components/turtle-video/usePreviewAudioSession.ts`、非アクティブ video reset は `src/components/turtle-video/useInactiveVideoManager.ts`、render loop / metadata wait / start-stop engine は `src/components/turtle-video/usePreviewEngine.ts` へ抽出されています。また、Phase 2b の入口として `src/components/turtle-video/previewRuntime.ts` を介した preview runtime 注入境界が追加され、`src/flavors/standard/standardPreviewRuntime.ts` と `src/flavors/apple-safari/appleSafariPreviewRuntime.ts` から flavor ごとに差し替え可能になりました。さらに preview 用 platform capability の確定も runtime 側へ移り、shared の `TurtleVideo.tsx` は capability 解決を直接持たない構成になっています。現時点の active preview 実装本体は `src/flavors/standard/preview/` と `src/flavors/apple-safari/preview/` にあり、preview hook / preview policy は runtime ごとに別ファイルを参照します。Phase 3 完了により、Safari 専用の `iosSafariAudio` helper、visibility 復帰時の AudioContext resume/retry、route refresh は `src/flavors/apple-safari/preview/` のみが持ち、standard 側はそれらを持たない標準 audio policy に固定されました。Phase 4 完了により export も `src/components/turtle-video/exportRuntime.ts` 経由の注入構造へ移り、active export 実装は `src/flavors/standard/export/` と `src/flavors/apple-safari/export/` が所有します。shared の `src/hooks/useExport.ts` は `createUseExport()` facade と共通 core を提供し、`shouldUseOfflineAudioPreRender()` は shared quality strategy として残しつつ、Safari 専用 MediaRecorder 経路は `src/flavors/apple-safari/export/iosSafariMediaRecorder.ts` のみが持つ構成になりました。Phase 5 完了により save / load も `src/components/turtle-video/saveRuntime.ts` と `src/stores/projectPersistence.ts` を境界に flavor-owned save runtime へ移り、`projectStore` は shared schema / orchestration を維持したまま永続化 adapter を注入で差し替えられる構成になっています。Phase 6 完了により shared UI は `src/app/appFlavorUi.ts` と `appFlavor` 注入を通じて flavor-aware な badge / help / save guidance / preview notice を描画し、`Header.tsx`・`PreviewSection.tsx`・`SaveLoadModal.tsx`・`SectionHelpModal.tsx` が platform 直判定なしで期待値を表現する構成になりました。Phase 7 完了により `src/test/standardFlavorRegression.test.ts` と `src/test/appleSafariFlavorRegression.test.ts` が flavor 単位の preview/export 回帰を固定し、`src/test/stores/projectStoreSave.test.ts` が shared schema round-trip と legacy narration compatibility を検証する構成になっています。
 
 | ストア | 責務 |
 |--------|------|
@@ -146,10 +161,11 @@ TurtleVideo 本体では段階的な責務分離も開始しており、tab/page
 | `projectStore` | プロジェクト保存・読み込み管理 |
 | `logStore` | ログ管理（エラー・警告・情報） |
 | `uiStore` | UI状態（トースト、モーダル、再生状態） |
+| `offlineModeStore` | オフラインモードの永続化状態管理（AI 通信・更新確認のガード） |
 
 ## 主要な型定義
 
-- `MediaItem`: 動画/画像クリップの全プロパティ
+- `MediaItem`: 動画/画像クリップの全プロパティ（`thumbnailMode` / `thumbnailSourceTime` を含む）
 - `AudioTrack`: BGM/ナレーションの共通型
 - `CaptionItem`: キャプションアイテム
 - `VoiceId` / `VoiceOption`: AIボイスの型

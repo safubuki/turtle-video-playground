@@ -1,3 +1,14 @@
+/**
+ * @file usePreviewEngine.ts (standard flavor)
+ * @author Turtle Village
+ * @copyright Copyright (C) 2026 safubuki (Turtle Village)
+ * @license GPL-3.0-or-later
+ * @description Android / PC (standard) フレーバー専用のプレビュー再生エンジン。
+ * renderFrame による Canvas 描画、タイムライン進行、音声ルーティング、
+ * トランジション合成、stall 検知とリカバリを担う。
+ * apple-safari フレーバーとは物理的に分離されており、このファイルの変更は
+ * iOS Safari のプレビューに影響しない。
+ */
 import { useCallback, useRef, type MutableRefObject } from 'react';
 
 import {
@@ -11,15 +22,78 @@ import type {
   MediaElementsRef,
   MediaItem,
   NarrationClip,
+  VideoTitleSettings,
+  WatermarkOverlay,
+  EndrollOverlay,
 } from '../../../types';
-import type { ExportPreparationStep, UseExportReturn } from '../../../hooks/useExport';
+import type { ExportPreparationStep, UseExportReturn } from '../../../hooks/export-strategies/types';
+import { resolveCaptionFontFamily } from '../../../utils/captionFontCatalog';
+import {
+  drawCaptionBackgroundBand,
+  resolveCaptionAnchor,
+  resolveCaptionBackgroundStyle,
+  resolveCaptionBaseFontSize,
+  resolveCaptionGlyphStyle,
+  resolveCaptionLayoutScale,
+} from '../../../utils/captionStyle';
+import { drawVideoTitleFrame } from '../../../utils/videoTitle';
+import { shouldClearPreviewCanvas } from '../../../utils/previewCanvasClear';
+import { drawWatermarkOverlayFrame } from '../../../utils/watermarkOverlay';
+import {
+  drawEndrollFrame,
+  getEndrollDuration,
+  resolveBgmEndrollFadeGain,
+} from '../../../utils/endrollOverlay';
+import { captureCaptionFreeSnapshot, type CaptionFreeSnapshot } from '../../../utils/canvas';
+import {
+  applyVideoElementPlaybackRate,
+  drawSpeedBadgeFrame,
+  resolveExportTimelineWallDivisorForItem,
+  resolveSpeedAwareVideoSyncThresholdSec,
+  resolveVideoElementPlaybackRateForContext,
+  resolveVideoSafeEndSourceTime,
+  resolveVideoSourceTime,
+  wallDeltaToExportTimelineDelta,
+} from '../../../utils/playbackSpeed';
+import {
+  getIncomingTransitionOverlay,
+  getOutgoingTransitionOverlay,
+} from '../../../utils/clipTransitions';
+import {
+  computeTransitionTimelineRanges,
+  findActiveTimelineItemWithTransitions,
+  getClipOverlapToNext,
+  getTimelineAdvanceForItem,
+} from '../../../utils/transitionTimeline';
 import type { LogCategory } from '../../../stores/logStore';
 import { useMediaStore } from '../../../stores';
+import {
+  isBgmClipId,
+  resolveBgmClipsEffectivePlayback,
+  resolvePipelineClipEffectivePlayback,
+  useAudioStore,
+} from '../../../stores/audioStore';
 import { useProjectStore } from '../../../stores/projectStore';
 import type { PlatformCapabilities } from '../../../utils/platform';
-import { collectPlaybackBlockingVideos, findActiveTimelineItem } from '../../../utils/playbackTimeline';
-import { isCaptionActiveAtTime } from '../../../utils/captionTimeline';
-import { getExportFrameTiming, resolveExportDuration } from '../../../utils/exportTimeline';
+import { collectPlaybackBlockingVideos } from '../../../utils/playbackTimeline';
+import { isCaptionActiveAtTime, resolveCaptionDisplaySegment } from '../../../utils/captionTimeline';
+import {
+  getExportFrameTiming,
+  resolveExportDuration,
+  resolveFrameDrivenExportTimeSec,
+  shouldUseFrameDrivenExportPacing,
+  evaluateFrameDrivenExportStall,
+} from '../../../utils/exportTimeline';
+import { createRenderedFrameTracker } from '../../../utils/exportDiagnostics';
+import { createExportFrameProfiler } from '../../../utils/exportFrameProfiler';
+import { resolveMediaBaseScale } from '../../../stores/canvasStore';
+import {
+  normalizeRotation,
+  prepareUniformMediaBlurSource,
+  resolveMediaBlurPixels,
+  resolveMediaBlurFilter,
+  resolveRotatedFitDimensions,
+} from '../../../utils/canvas';
 import {
   ANDROID_PREVIEW_RESYNC_THRESHOLD_SEC,
   ANDROID_PREVIEW_SOFT_DRAW_DRIFT_THRESHOLD_SEC,
@@ -35,6 +109,10 @@ import {
   shouldMuteNativeMediaElement,
   shouldPrimeFutureInactiveVideoInPreview,
   getAndroidPreviewRecoveryDecision,
+  getStandardExportVideoBoundaryStallDecision,
+  STANDARD_EXPORT_VIDEO_HEAD_MIN_READY_STATE,
+  getStandardPreviewStallKickDecision,
+  shouldDrawFadeStallSnapshotFrame,
   shouldRecoverAudioOnlyAfterVideoBoundary,
   shouldReinitializeAudioRoute,
   shouldRetryAudioOnlyPrimeAtPreviewStart,
@@ -67,11 +145,33 @@ interface PreparedPreviewAudioNodesResult {
 interface UsePreviewEngineParams {
   captions: Caption[];
   captionSettings: CaptionSettings;
+  /**
+   * 動画タイトル（Issue #211）。描画自体は videoTitleRef から読むが、
+   * 変更でプレビューを再描画させるため値としても受け取る（captionSettings と同じ理由）。
+   */
+  videoTitle: VideoTitleSettings;
+  /** ウォーターマーク。停止中の編集反映のため値としても受け取る */
+  watermarkOverlay?: WatermarkOverlay;
   mediaItemsRef: MutableRefObject<MediaItem[]>;
   bgmRef: MutableRefObject<AudioTrack | null>;
   narrationsRef: MutableRefObject<NarrationClip[]>;
   captionsRef: MutableRefObject<Caption[]>;
   captionSettingsRef: MutableRefObject<CaptionSettings>;
+  /** 動画タイトル（Issue #211）。キャプションとは別管理で 1 件だけ描画する */
+  videoTitleRef: MutableRefObject<VideoTitleSettings>;
+  watermarkOverlayRef?: MutableRefObject<WatermarkOverlay>;
+  watermarkImageRef?: MutableRefObject<HTMLImageElement | null>;
+  /** エンドロール（クリップ後に続く単色背景 + ロゴ）。無効時は尺 0 で従来どおり */
+  endrollOverlayRef?: MutableRefObject<EndrollOverlay>;
+  endrollImageRef?: MutableRefObject<HTMLImageElement | null>;
+  /** クリップだけの尺。エンドロール区間の判定境界に使う */
+  clipsDurationRef?: MutableRefObject<number>;
+  /**
+   * キャプションを描く直前のフレームを保存する先（キャプション設定のミニプレビュー用）。
+   * メインプレビューの canvas を直接転写すると焼き込み済みキャプションと二重になるため、
+   * キャプション抜きの状態をここへ控える。
+   */
+  captionFreeSnapshotRef?: MutableRefObject<CaptionFreeSnapshot>;
   totalDurationRef: MutableRefObject<number>;
   currentTimeRef: MutableRefObject<number>;
   canvasRef: MutableRefObject<HTMLCanvasElement | null>;
@@ -144,6 +244,11 @@ interface UsePreviewEngineParams {
   logInfo: LogFn;
   logWarn: LogFn;
   logDebug: LogFn;
+  /**
+   * エクスポート後に共有 <video>/<audio> DOM を作り直す（MediaResourceLoader remount）。
+   * 同一要素上の hard src reset では Chromium の decoder wedge が再発するため Issue #209 の本命経路。
+   */
+  remountSharedPreviewMedia?: () => Promise<'ready' | 'timeout' | 'cancelled'>;
 }
 
 interface UsePreviewEngineResult {
@@ -197,7 +302,7 @@ const silencePreviewBgmOutput = (
   }
 };
 
-const applyPreviewAudioOutputState = (
+export const applyPreviewAudioOutputState = (
   policy: PreviewPlatformPolicy,
   mediaEl: HTMLMediaElement,
   options: {
@@ -205,6 +310,7 @@ const applyPreviewAudioOutputState = (
     desiredVolume: number;
     audibleSourceCount: number;
     isExporting: boolean;
+    baseVolume?: number;
   },
 ) => {
   const sourceType = mediaEl.tagName === 'AUDIO' ? 'audio' : 'video';
@@ -213,6 +319,7 @@ const applyPreviewAudioOutputState = (
     isExporting: options.isExporting,
     audibleSourceCount: options.audibleSourceCount,
     desiredVolume: options.desiredVolume,
+    baseVolume: options.baseVolume,
     sourceType,
   });
   const shouldMuteNative =
@@ -222,9 +329,20 @@ const applyPreviewAudioOutputState = (
         isExporting: options.isExporting,
       });
 
+  // エクスポート中に WebAudio ノードを持たない要素は、ソースノードで
+  // スピーカー出力が横取りされないため native 再生がそのまま漏れる。
+  // 出力音声は OfflineAudioContext で別途生成されており、この要素の live 再生は
+  // ファイルに入らない（＝スピーカーから聞こえるだけ）ため、必ず無音にする。
+  const shouldSilenceUncapturedDuringExport =
+    options.isExporting && outputMode === 'webaudio' && !options.hasAudioNode;
+
   if (shouldMuteNative && options.hasAudioNode) {
     mediaEl.defaultMuted = false;
     mediaEl.muted = false;
+    mediaEl.volume = 0;
+  } else if (shouldSilenceUncapturedDuringExport) {
+    mediaEl.defaultMuted = true;
+    mediaEl.muted = true;
     mediaEl.volume = 0;
   } else {
     mediaEl.defaultMuted = shouldMuteNative;
@@ -264,7 +382,340 @@ const PREVIEW_ANDROID_RECOVERY_MIN_INTERVAL_MS = 1000;
 const PREVIEW_ANDROID_RECOVERY_DRIFT_THRESHOLD_SEC = 0.8;
 // 境界通過直後 500ms は media clock の自然再生に任せ、recovery seek を抑止する。
 const PREVIEW_ANDROID_RECOVERY_SKIP_AFTER_BOUNDARY_SEC = 0.5;
+// recovery seek は最低間隔 (1秒) を守りつつ、1 segment あたり最大 3 回まで再試行を許可する。
+// 旧実装の「1 回限り」は、その 1 回が失敗すると区間まるごとフリーズする穴があった。
+const PREVIEW_ANDROID_RECOVERY_MAX_SEEKS_PER_SEGMENT = 3;
+// stall watchdog の状態は rAF の連続性 (250ms 以内の再評価) を前提に保持する。
+// それ以上途切れたら境界跨ぎ・タブ非表示などとみなし、stall 計測をやり直す。
+const PREVIEW_STALL_STATE_CONTINUITY_MS = 250;
+// fade 用の非黒スナップショットは 200ms ごとに取り直す (毎フレームの drawImage 二重化を避ける)。
+const PREVIEW_FADE_STALL_SNAPSHOT_INTERVAL_MS = 200;
+const PREVIEW_FADE_STALL_HOLD_LOG_INTERVAL_MS = 1000;
 const PREVIEW_END_THRESHOLD_SEC = 0.03;
+// プレビュー開始時、active/先頭 video が warmup 目標より大きく先行した位置（エクスポート等で
+// 終端まで再生され ended で残った状態）にある場合に load() で decoder をリセットする閾値。
+// 通常の warmup シーク（±0.2s 程度）では発火せず、明らかな取り残し（終端付近）だけを対象にする。
+const PREVIEW_STRANDED_SEEK_RESET_THRESHOLD_SEC = 0.5;
+
+/**
+ * プレビュー開始 warmup で、active/先頭 video の decoder を load() でリセットすべきか判定する純ロジック。
+ *
+ * - `readyState === 0`: メタデータ未取得。従来どおり load() で読み込ませる。
+ * - `ended` もしくは warmup 目標を大きく超えた currentTime: エクスポート等で終端まで再生された
+ *   取り残し状態。この位置から先頭へ巻き戻すと Chrome で逆方向シークが settle せず、
+ *   preflight 早期判定→ループ側の毎フレーム再シークで黒フレーム点滅を起こす（Issue #209）。
+ *   load() で一度クリーンにリセットしてから warmup シークを待たせる。
+ */
+export function shouldResetStrandedPreviewVideo(input: {
+  readyState: number;
+  ended: boolean;
+  currentTime: number;
+  warmupTargetTime: number;
+  strandedThresholdSec?: number;
+}): boolean {
+  const threshold = input.strandedThresholdSec ?? PREVIEW_STRANDED_SEEK_RESET_THRESHOLD_SEC;
+  if (input.readyState === 0) return true;
+  if (input.ended) return true;
+  return input.currentTime > input.warmupTargetTime + threshold;
+}
+
+// active video のデコード停止（readyState が 1 以下 + seeking のまま）が「継続している」と
+// みなすまでの猶予。通常の seek は数十〜百数十ms で settle するため、これを超えて
+// readyState が上がらない場合だけを異常な stall として recover 対象にする。
+const PREVIEW_DECODE_STALL_RECOVER_AFTER_MS = 300;
+// recover（load()+reseek）の最短間隔。連続再試行で load ループに陥らないよう throttle する。
+const PREVIEW_DECODE_STALL_RECOVER_THROTTLE_MS = 1200;
+
+/**
+ * 再生中 active video が「Canvas に描ける状態でない」まま張り付いているか。
+ * Issue #209 再発: readyState1+seeking 固着で videoCT だけ進む。
+ * paused 単体は stall に含めない（hard reset 直後の pause を再 reset ループにしない）。
+ * paused 放置は play() 経路で扱う。
+ */
+export function isActiveVideoUndrawableForStall(input: {
+  readyState: number;
+  seeking: boolean;
+  paused?: boolean;
+  videoWidth: number;
+  videoHeight: number;
+}): boolean {
+  if (input.readyState < MIN_VIDEO_READY_STATE_FOR_CURRENT_FRAME) return true;
+  if (input.seeking) return true;
+  if (input.videoWidth <= 0 || input.videoHeight <= 0) return true;
+  return false;
+}
+
+/**
+ * 再生中 active video のデコード停止を検知し、load() による decoder リセットで復旧すべきか判定する純ロジック。
+ *
+ * 症状（Issue #209 / エクスポート後プレビュー）:
+ * - `readyState` が低い / `seeking` 残留 / 寸法 0 / paused 残留で描画不能
+ * - wall-clock（スライダー）は進むのに映像が更新されない
+ * 通常の seek は短時間で settle するため、stall 継続時間が猶予を超え、かつ throttle 間隔を空けたときだけ
+ * recover する（`seeked` 待ちの正常状態を誤って壊さない）。
+ *
+ * @returns recover すべきなら true。呼び出し側は load()+目標への reseek を行う。
+ */
+export function shouldRecoverDecodeStalledActiveVideo(input: {
+  isActivePlaying: boolean;
+  isExporting: boolean;
+  isUserSeeking: boolean;
+  hasError: boolean;
+  readyState: number;
+  seeking: boolean;
+  /** 省略時は readyState<=1 && seeking のみ（後方互換）。指定時は描画不能条件を広く見る。 */
+  paused?: boolean;
+  videoWidth?: number;
+  videoHeight?: number;
+  nowMs: number;
+  stallSinceMs: number | null;
+  lastRecoverAtMs: number;
+  stallGraceMs?: number;
+  throttleMs?: number;
+}): boolean {
+  if (!input.isActivePlaying || input.isExporting || input.isUserSeeking || input.hasError) {
+    return false;
+  }
+  const useExtended =
+    input.paused !== undefined
+    || input.videoWidth !== undefined
+    || input.videoHeight !== undefined;
+  const isStalled = useExtended
+    ? isActiveVideoUndrawableForStall({
+      readyState: input.readyState,
+      seeking: input.seeking,
+      paused: input.paused ?? false,
+      videoWidth: input.videoWidth ?? 0,
+      videoHeight: input.videoHeight ?? 0,
+    })
+    : (input.readyState <= 1 && input.seeking);
+  if (!isStalled || input.stallSinceMs === null) return false;
+  const grace = input.stallGraceMs ?? PREVIEW_DECODE_STALL_RECOVER_AFTER_MS;
+  const throttle = input.throttleMs ?? PREVIEW_DECODE_STALL_RECOVER_THROTTLE_MS;
+  if (input.nowMs - input.stallSinceMs < grace) return false;
+  if (input.nowMs - input.lastRecoverAtMs < throttle) return false;
+  return true;
+}
+
+/** エクスポート直後の video decoder リセットで metadata 待ちに使う既定タイムアウト。 */
+export const POST_EXPORT_VIDEO_RESET_TIMEOUT_MS = 4500;
+/** 再生中の seek-stall 復旧を急かす（ログ実測では 300ms 猶予でも recover が間に合わず黒点滅が継続）。 */
+const PREVIEW_DECODE_STALL_RECOVER_AFTER_MS_POST_EXPORT = 180;
+/**
+ * post-export guard 中に連続で描画できたフレーム数。
+ * 2026-07-24 previewlog2: 8 フレーム（~80ms）で clear すると直後に readyState1+seeking 再 wedge。
+ * remount 後も短い偽 drawable を弾くため多めに取る。
+ */
+export const POST_EXPORT_DRAWABLE_FRAMES_TO_CLEAR_GUARD = 45;
+/** remount 完了待ちの既定タイムアウト（MediaResourceLoader 再生成 + metadata）。 */
+export const POST_EXPORT_MEDIA_REMOUNT_TIMEOUT_MS = 5000;
+
+export type ResetSharedPreviewVideoMode = 'load' | 'hard';
+
+/**
+ * remount 後に共有 video が mediaElementsRef に揃い、metadata が立つまで待つ（Issue #209）。
+ * TurtleVideo の setReloadKey + 本 helper で、同一 DOM 上の hard reset では潰せない decoder wedge を回避する。
+ */
+export async function waitForSharedPreviewMediaRemount(options: {
+  getVideoItems: () => Array<{ id: string; trimStart?: number }>;
+  getVideoElement: (id: string) => HTMLVideoElement | undefined;
+  shouldContinue: () => boolean;
+  timeoutMs?: number;
+  pollMs?: number;
+}): Promise<'ready' | 'timeout' | 'cancelled'> {
+  const timeoutMs = options.timeoutMs ?? POST_EXPORT_MEDIA_REMOUNT_TIMEOUT_MS;
+  const pollMs = options.pollMs ?? 40;
+  const waitUntil = Date.now() + timeoutMs;
+
+  while (Date.now() < waitUntil) {
+    if (!options.shouldContinue()) return 'cancelled';
+    const videos = options.getVideoItems();
+    if (videos.length === 0) return 'ready';
+
+    let allReady = true;
+    for (const item of videos) {
+      const el = options.getVideoElement(item.id);
+      if (!el || el.readyState < MIN_VIDEO_READY_STATE_FOR_SEEK || el.error) {
+        allReady = false;
+        break;
+      }
+    }
+    if (allReady) {
+      for (const item of videos) {
+        const el = options.getVideoElement(item.id);
+        if (!el) continue;
+        const target = Number.isFinite(item.trimStart) ? Math.max(0, item.trimStart!) : 0;
+        try {
+          if (Math.abs(el.currentTime - target) > PREVIEW_START_READY_SYNC_TOLERANCE_SEC) {
+            el.currentTime = target;
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      return 'ready';
+    }
+    await new Promise<void>((r) => setTimeout(r, pollMs));
+  }
+  return options.shouldContinue() ? 'timeout' : 'cancelled';
+}
+
+/**
+ * 共有 <video> の decoder をリセットし、目標時刻へ seek 完了まで待つ（Issue #209）。
+ *
+ * - `load`: src を維持したまま load()（MediaElementSource を壊さない軽量経路）
+ * - `hard`: src を一度外して再設定し、Chrome の wedge した decoder を作り直す。
+ *   2026-07-24 実機ログでは load のみの eager reset 後も再生 1 秒で readyState1+seeking 固着したため hard を本命にする。
+ *   previewlog2 では hard でも再 wedge するため、主経路は MediaResourceLoader remount（waitForSharedPreviewMediaRemount）。
+ */
+export async function resetSharedPreviewVideoElement(
+  videoElement: HTMLVideoElement,
+  targetTime: number,
+  shouldContinue: () => boolean,
+  timeoutMs = POST_EXPORT_VIDEO_RESET_TIMEOUT_MS,
+  mode: ResetSharedPreviewVideoMode = 'hard',
+): Promise<'ready' | 'timeout' | 'cancelled'> {
+  const safeTarget = Number.isFinite(targetTime) ? Math.max(0, targetTime) : 0;
+  const preservedSrc =
+    videoElement.getAttribute('src')
+    || videoElement.currentSrc
+    || '';
+
+  try {
+    videoElement.pause();
+  } catch {
+    /* ignore */
+  }
+
+  try {
+    if (mode === 'hard' && preservedSrc) {
+      // decoder を完全に捨てる。MediaElementSource は element に紐づくため src 再設定は安全。
+      videoElement.removeAttribute('src');
+      videoElement.load();
+      await new Promise<void>((r) => setTimeout(r, 0));
+      if (!shouldContinue()) return 'cancelled';
+      videoElement.src = preservedSrc;
+      videoElement.preload = 'auto';
+      videoElement.load();
+    } else {
+      videoElement.load();
+    }
+  } catch {
+    /* ignore */
+  }
+
+  const waitUntil = Date.now() + timeoutMs;
+  const pollMs = 40;
+
+  // metadata 待ち
+  while (Date.now() < waitUntil) {
+    if (!shouldContinue()) return 'cancelled';
+    if (videoElement.error) return 'timeout';
+    if (videoElement.readyState >= MIN_VIDEO_READY_STATE_FOR_SEEK) break;
+    await new Promise<void>((r) => setTimeout(r, pollMs));
+  }
+  if (!shouldContinue()) return 'cancelled';
+  if (videoElement.readyState < MIN_VIDEO_READY_STATE_FOR_SEEK) return 'timeout';
+
+  try {
+    if (Math.abs(videoElement.currentTime - safeTarget) > PREVIEW_START_READY_SYNC_TOLERANCE_SEC) {
+      videoElement.currentTime = safeTarget;
+    }
+  } catch {
+    /* ignore */
+  }
+
+  // seek + 描画可能フレーム待ち（readyState>=2 かつ寸法あり、seeking でない）
+  while (Date.now() < waitUntil) {
+    if (!shouldContinue()) return 'cancelled';
+    if (videoElement.error) return 'timeout';
+    const drift = Math.abs(videoElement.currentTime - safeTarget);
+    if (
+      !videoElement.seeking
+      && videoElement.readyState >= MIN_VIDEO_READY_STATE_FOR_CURRENT_FRAME
+      && videoElement.videoWidth > 0
+      && videoElement.videoHeight > 0
+      && drift <= PREVIEW_START_READY_SYNC_TOLERANCE_SEC
+    ) {
+      // デコーダを温める: 無音で一瞬 play→pause（描画可能を維持したまま）
+      try {
+        const prevMuted = videoElement.muted;
+        videoElement.muted = true;
+        await videoElement.play().catch(() => undefined);
+        if (!shouldContinue()) return 'cancelled';
+        videoElement.pause();
+        videoElement.muted = prevMuted;
+        if (Math.abs(videoElement.currentTime - safeTarget) > PREVIEW_START_READY_SYNC_TOLERANCE_SEC) {
+          videoElement.currentTime = safeTarget;
+          await new Promise<void>((r) => setTimeout(r, 40));
+        }
+      } catch {
+        /* ignore */
+      }
+      if (
+        !videoElement.seeking
+        && videoElement.readyState >= MIN_VIDEO_READY_STATE_FOR_CURRENT_FRAME
+        && videoElement.videoWidth > 0
+      ) {
+        return 'ready';
+      }
+    }
+    await new Promise<void>((r) => setTimeout(r, pollMs));
+  }
+  return shouldContinue() ? 'timeout' : 'cancelled';
+}
+
+/**
+ * 同期版 hard reset（renderFrame 内から呼ぶ）。await できないため load/src 再設定だけ行い、
+ * 次フレーム以降の readyState 上昇に任せる。
+ */
+export function kickHardResetPreviewVideoElement(
+  videoElement: HTMLVideoElement,
+  targetTime: number,
+): void {
+  const preservedSrc =
+    videoElement.getAttribute('src')
+    || videoElement.currentSrc
+    || '';
+  try {
+    videoElement.pause();
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (preservedSrc) {
+      videoElement.removeAttribute('src');
+      videoElement.load();
+      videoElement.src = preservedSrc;
+      videoElement.preload = 'auto';
+    }
+    videoElement.load();
+  } catch {
+    /* ignore */
+  }
+  const reseek = () => {
+    try {
+      if (videoElement.readyState >= MIN_VIDEO_READY_STATE_FOR_SEEK && Number.isFinite(targetTime)) {
+        videoElement.currentTime = Math.max(0, targetTime);
+      }
+    } catch {
+      /* ignore */
+    }
+    videoElement.removeEventListener('loadedmetadata', reseek);
+    videoElement.removeEventListener('loadeddata', reseek);
+  };
+  videoElement.addEventListener('loadedmetadata', reseek);
+  videoElement.addEventListener('loadeddata', reseek);
+  window.setTimeout(reseek, 80);
+}
+
+/** hard reset 直後の play 抑止時間。decoder が metadata を上げる前に play すると再 wedge しやすい。 */
+export const POST_EXPORT_PLAY_SUPPRESS_AFTER_HARD_RESET_MS = 350;
+
+// フレーム駆動エクスポートで VideoEncoder への投入が停滞したとみなすまでの許容時間。
+// これを超えて投入数が進まない場合は壁時計ペーシングへフォールバックし、
+// 「書き出し準備中」から進まないハングを防ぐ。
+const FRAME_DRIVEN_EXPORT_STALL_TIMEOUT_MS = 2000;
 // 再生開始直後は seeked / canplay の到着を数フレームだけ待ち、遅ければ loop を止めない。
 const PREVIEW_START_READY_POLL_INTERVAL_MS = 40;
 const PREVIEW_START_READY_TIMEOUT_MS = 800;
@@ -353,6 +804,17 @@ interface NextVideoPrebufferDiagState {
   targetSec: number;
   leadSec: number | null;
   armed: boolean;
+}
+
+interface ExportVideoBoundaryStallState {
+  key: string;
+  previousVideoId: string | null;
+  videoId: string;
+  startedAtMs: number;
+  anchorTimelineSec: number;
+  anchorFrameIndex: number;
+  anchorTargetTime: number;
+  anchorSeekApplied: boolean;
 }
 
 // Android 実機で一発 play が落ちても数回は吸収するための retry 設定。
@@ -570,11 +1032,20 @@ const waitForPreviewCacheVideoReady = async (
 export function usePreviewEngine({
   captions,
   captionSettings,
+  videoTitle,
+  watermarkOverlay,
   mediaItemsRef,
   bgmRef,
   narrationsRef,
   captionsRef,
   captionSettingsRef,
+  videoTitleRef,
+  watermarkOverlayRef,
+  watermarkImageRef,
+  endrollOverlayRef,
+  endrollImageRef,
+  clipsDurationRef,
+  captionFreeSnapshotRef,
   totalDurationRef,
   currentTimeRef,
   canvasRef,
@@ -633,7 +1104,9 @@ export function usePreviewEngine({
   cancelPendingSeekPlaybackPrepare,
   detachGlobalSeekEndListeners,
   ensureAudioNodeForElement,
-  detachAudioNode,
+  // 経路ラッチ導入により rAF ループ内での detach は廃止（音量変更時のカクつき対策）。
+  // クリーンアップ経路（要素差し替え/アンマウント）は usePreviewAudioSession 側が担当する。
+  detachAudioNode: _detachAudioNode,
   preparePreviewAudioNodesForTime,
   preparePreviewAudioNodesForUpcomingVideos,
   primePreviewAudioOnlyTracksAtTime,
@@ -647,6 +1120,7 @@ export function usePreviewEngine({
   logInfo,
   logWarn,
   logDebug,
+  remountSharedPreviewMedia,
 }: UsePreviewEngineParams): UsePreviewEngineResult {
   const safeSetPreviewPlaying = (playing: boolean) => {
     setPreviewPlaying(playing);
@@ -670,6 +1144,32 @@ export function usePreviewEngine({
   const setPreviewLoadingLabelValue = setPreviewLoadingLabel ?? (() => undefined);
   const activePreviewModeRef = useRef<PreviewEngineMode>('idle');
   const currentExportSessionIdRef = useRef<string | null>(null);
+  const frameDrivenExportEnabledRef = useRef(false);
+  // 【Issue #215】export の render loop が実際に描画した最後のフレーム番号（未描画は null）。
+  const exportRenderedFrameIndexRef = useRef<number | null>(null);
+  // 【#215 再発調査】実際に描かれた「相異なる」フレーム番号を数える。
+  // 投入数との差が「同じ画の複製投入」＝映像が止まって見える量になる。
+  const exportRenderedFrameTrackerRef = useRef(createRenderedFrameTracker());
+  // エクスポート 1 フレームの内訳（描画 / エンコード / その他）を実測する。
+  // 「プレビューは滑らかなのに書き出しだけ遅い」原因を数字で切り分けるため。
+  const exportFrameProfilerRef = useRef(createExportFrameProfiler(() => getStandardPreviewNow()));
+  // 動画を含む export で VideoEncoder が詰まった間だけ、共有 <video> と壁時計を
+  // 一緒に停止する。エンコーダーだけが遅れて終端の黒 Canvas を大量補完する回帰を防ぐ。
+  const exportBackpressurePausedRef = useRef(false);
+  const exportBackpressurePausedAtMsRef = useRef<number | null>(null);
+  // export 開始 video / video→video 境界で、active 動画の連続再生準備だけを待つ。
+  // inactive 動画の常時 prefetch は全体 FPS を落とすため行わず、待機中だけ export 時計を固定する。
+  const exportVideoBoundaryStallRef = useRef<ExportVideoBoundaryStallState | null>(null);
+  const exportVideoBoundaryHandledKeyRef = useRef<string | null>(null);
+  // 倍速 export: 映像は 1x 連続再生し、タイムラインだけ wall/speed で進める（seek 駆動は静止画化するため不採用）。
+  const exportTimelineSecRef = useRef(0);
+  const exportLastWallNowMsRef = useRef<number | null>(null);
+  const frameDrivenExportSubmittedCountRef = useRef(0);
+  const frameDrivenExportLastRenderedCountRef = useRef<number | null>(null);
+  // フレーム駆動ウォッチドッグ: 投入数が進まないまま停滞したら壁時計へフォールバックする。
+  const frameDrivenExportStallObservedCountRef = useRef(0);
+  const frameDrivenExportStallLastAdvanceAtMsRef = useRef(0);
+  const frameDrivenExportForcedWallClockRef = useRef(false);
   const currentPreviewCacheBuildSessionIdRef = useRef<string | null>(null);
   const pendingPreviewCacheBuildResolverRef = useRef<((success: boolean) => void) | null>(null);
   const androidPreviewRecoveryRef = useRef<Record<string, {
@@ -682,7 +1182,36 @@ export function usePreviewEngine({
   }>>({});
   const androidPreviewHoldLogAtRef = useRef<Record<string, number>>({});
   const androidPreviewLastSeekAtRef = useRef<Record<string, number>>({});
-  const androidPreviewRecoveredSegmentRef = useRef<Record<string, string>>({});
+  const androidPreviewRecoveredSegmentRef = useRef<Record<string, { key: string; count: number }>>({});
+  // 再生中 active video の seeking / readyState 固着を検出する watchdog の per-video 状態。
+  const videoStallWatchdogRef = useRef<Record<string, {
+    stalledSinceMs: number;
+    lastKickAtMs: number;
+    kickCount: number;
+    lastSeenAtMs: number;
+  }>>({});
+  // fade region 中のデコーダ固着時に黒の代わりに描く、直前の正常フレームのスナップショット。
+  const fadeStallSnapshotRef = useRef<{
+    videoId: string | null;
+    canvas: HTMLCanvasElement | null;
+    capturedAtMs: number;
+  }>({ videoId: null, canvas: null, capturedAtMs: 0 });
+  const fadeStallHoldLogAtRef = useRef<Record<string, number>>({});
+  const previewPlayFailureLogAtRef = useRef<Record<string, number>>({});
+  // active video のデコード停止（readyState<=1 + seeking 継続）を検知するための状態。
+  // stall を最初に観測した時刻と、直近に load() 復旧を試みた時刻を video 単位で保持する。
+  const videoDecodeStallSinceRef = useRef<Record<string, number>>({});
+  const videoDecodeStallRecoverAtRef = useRef<Record<string, number>>({});
+  // 直近にエクスポートを実行したか。true の間は post-export guard 有効。
+  // **最初の描画可能フレームが連続で揃うまで clear しない**（2026-07-24 ログ:
+  // eager reset 完了で即 clear → 5 秒後の play で startEngine 再 reset が走らず黒点滅）。
+  const exportRanSinceLastPreviewRef = useRef(false);
+  // remount が未完了のとき true。同一 DOM 上 hard reset では wedge が再発するため必須（previewlog2）。
+  const postExportNeedsRemountRef = useRef(false);
+  // post-export guard 中に連続で canDraw できたフレーム数。
+  const postExportDrawableStreakRef = useRef(0);
+  // hard reset 直後は play() を短時間抑止して再 wedge を防ぐ。
+  const videoHardResetAtRef = useRef<Record<string, number>>({});
   const standardNextVideoPrebufferDiagRef = useRef<Record<string, NextVideoPrebufferDiagState>>({});
   const previewTimelineDiagnosticsRef = useRef<{
     lastRafNowMs: number | null;
@@ -709,6 +1238,13 @@ export function usePreviewEngine({
     previewTimelineDiagnosticsRef.current.beforeBoundarySampled = false;
     androidPreviewRecoveredSegmentRef.current = {};
     standardNextVideoPrebufferDiagRef.current = {};
+    videoStallWatchdogRef.current = {};
+    // canvas の確保は再利用し、参照情報だけ無効化する。
+    fadeStallSnapshotRef.current = {
+      videoId: null,
+      canvas: fadeStallSnapshotRef.current.canvas,
+      capturedAtMs: 0,
+    };
   }, []);
   const maybeAssignAndroidPreviewSeek = useCallback((
     {
@@ -736,7 +1272,14 @@ export function usePreviewEngine({
     try {
       videoEl.currentTime = targetTime;
       androidPreviewLastSeekAtRef.current[videoId] = Date.now();
-      androidPreviewRecoveredSegmentRef.current[videoId] = segmentRecoveryKey;
+      const previousRecovery = androidPreviewRecoveredSegmentRef.current[videoId];
+      const recoverySeekCount = previousRecovery?.key === segmentRecoveryKey
+        ? previousRecovery.count + 1
+        : 1;
+      androidPreviewRecoveredSegmentRef.current[videoId] = {
+        key: segmentRecoveryKey,
+        count: recoverySeekCount,
+      };
       logWarn('RENDER', 'preview.android.seek-assignment', {
         reason,
         videoId,
@@ -745,6 +1288,7 @@ export function usePreviewEngine({
         currentTimeBefore,
         drift,
         sinceLastSeekMs,
+        recoverySeekCount,
       });
       return true;
     } catch {
@@ -786,6 +1330,46 @@ export function usePreviewEngine({
       });
     },
     [logInfo],
+  );
+  // active video の正常フレームを定期スナップショットし、fade region 中のデコーダ固着時に
+  // 黒クリアの代わりへ流用する。出力 canvas に収まるサイズへ縮小してメモリを抑える。
+  const captureFadeStallSnapshot = useCallback(
+    (videoId: string, videoEl: HTMLVideoElement, maxWidth: number, maxHeight: number) => {
+      const now = Date.now();
+      const snapshot = fadeStallSnapshotRef.current;
+      if (
+        snapshot.videoId === videoId
+        && now - snapshot.capturedAtMs < PREVIEW_FADE_STALL_SNAPSHOT_INTERVAL_MS
+      ) {
+        return;
+      }
+      const videoWidth = videoEl.videoWidth;
+      const videoHeight = videoEl.videoHeight;
+      if (videoWidth <= 0 || videoHeight <= 0 || maxWidth <= 0 || maxHeight <= 0) {
+        return;
+      }
+      const scale = Math.min(1, maxWidth / videoWidth, maxHeight / videoHeight);
+      const width = Math.max(1, Math.round(videoWidth * scale));
+      const height = Math.max(1, Math.round(videoHeight * scale));
+      try {
+        let canvas = snapshot.canvas;
+        // サイズ変更は canvas 内容を破壊するため、既存スナップショットを温存して新規確保する。
+        if (!canvas || canvas.width !== width || canvas.height !== height) {
+          canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+        }
+        const snapshotCtx = canvas.getContext('2d');
+        if (!snapshotCtx) {
+          return;
+        }
+        snapshotCtx.drawImage(videoEl, 0, 0, width, height);
+        fadeStallSnapshotRef.current = { videoId, canvas, capturedAtMs: now };
+      } catch {
+        // drawImage は decode 状態次第で失敗しうる。失敗時は直前のスナップショットを維持する。
+      }
+    },
+    [],
   );
   const handleMediaElementLoaded = useCallback(
     (id: string, element: HTMLVideoElement | HTMLImageElement | HTMLAudioElement) => {
@@ -1112,6 +1696,10 @@ export function usePreviewEngine({
           bgm: bgmRef.current,
           narrations: narrationsRef.current,
           totalDuration: totalDurationRef.current,
+          // エンドロールの BGM フェード用（無効時は clipsDuration === totalDuration で無効化される）
+          clipsDuration: clipsDurationRef?.current ?? totalDurationRef.current,
+          endrollBgmFadeOut: getEndrollDuration(endrollOverlayRef?.current) > 0
+            && endrollOverlayRef?.current?.bgmFadeOut === true,
           getPlaybackTimeSec: () => currentTimeRef.current,
           onAudioPreRenderComplete: () => {
             startTimeRef.current = getStandardPreviewNow();
@@ -1142,17 +1730,37 @@ export function usePreviewEngine({
           }
         }
 
+        // === エンドロール区間の判定 ===
+        // クリップ再生後は単色背景 + ロゴだけを描く。キャプション・ウォーターマーク・
+        // 倍速バッジは描かない（いずれも映像に付随するもの）。
+        // ただし **BGM は流し続ける**ため、ここでは return せず描画だけを差し替える。
+        // エンドロール無効時は getEndrollDuration() が 0 を返し、以降は完全に従来どおり。
+        const activeEndroll = endrollOverlayRef?.current;
+        const endrollDurationSec = getEndrollDuration(activeEndroll);
+        const clipsDurationSec = clipsDurationRef?.current ?? totalDurationRef.current;
+        const isEndrollFrame = endrollDurationSec > 0 && time >= clipsDurationSec;
+
+        if (isEndrollFrame) {
+          // 動画要素は止めておく（エンドロール中に裏でデコードを回さない）
+          for (const item of mediaItemsRef.current) {
+            if (item.type !== 'video') continue;
+            const el = mediaElementsRef.current[item.id] as HTMLVideoElement | undefined;
+            if (el && !el.paused) {
+              el.pause();
+            }
+          }
+        }
+
         const currentItems = mediaItemsRef.current;
         const currentBgm = bgmRef.current;
         const currentNarrations = narrationsRef.current;
+        // ディゾルブ（重ねる）トランジションのオーバーラップを考慮したタイムライン区間。
+        // レンジ計算は 1 フレーム 1 回に抑え、active 判定へも同じ結果を渡す（GC 負荷対策）
+        const timelineRangeList = computeTransitionTimelineRanges(currentItems);
         const timelineRanges = new Map<string, { start: number; end: number }>();
-        let timelineCursor = 0;
-        currentItems.forEach((item) => {
-          const start = timelineCursor;
-          const end = start + Math.max(0, item.duration);
-          timelineRanges.set(item.id, { start, end });
-          timelineCursor = end;
-        });
+        for (const rangeEntry of timelineRangeList) {
+          timelineRanges.set(rangeEntry.id, { start: rangeEntry.start, end: rangeEntry.end });
+        }
 
         let activeId: string | null = null;
         let localTime = 0;
@@ -1166,7 +1774,12 @@ export function usePreviewEngine({
         const isAndroidPreviewPlayback =
           platformCapabilities.isAndroid
           && isStandardLivePreviewPlayback;
-        const active = findActiveTimelineItem(currentItems, time, totalDurationRef.current);
+        const active = findActiveTimelineItemWithTransitions(
+          currentItems,
+          time,
+          totalDurationRef.current,
+          timelineRangeList,
+        );
         if (active) {
           activeId = active.id;
           activeIndex = active.index;
@@ -1181,6 +1794,36 @@ export function usePreviewEngine({
             localTime = Math.max(0, lastItem.duration - 0.001);
           }
         }
+        // === ディゾルブ(重ねる)のオーバーラップ判定 ===
+        // 窓内では「前のクリップ」を準アクティブ(peer)として描画・再生継続し、
+        // 映像は次クリップを上にクロスフェード、音声は双方をクロスフェードする。
+        let overlapPeerId: string | null = null;
+        let overlapPeerLocalTime: number | null = null;
+        let overlapCrossInAlpha: number | null = null;
+        let overlapAudioCrossIn: number | null = null;
+        let overlapAudioCrossOut = 0;
+        if (activeId && activeIndex > 0) {
+          const prevOverlapItem = currentItems[activeIndex - 1];
+          const prevOverlapRange = timelineRanges.get(prevOverlapItem.id);
+          const activeOverlapRange = timelineRanges.get(activeId);
+          const overlapSec = getClipOverlapToNext(prevOverlapItem, currentItems[activeIndex]);
+          if (
+            overlapSec > 0
+            && prevOverlapRange
+            && activeOverlapRange
+            && time >= activeOverlapRange.start
+            && time < prevOverlapRange.end - 0.001
+          ) {
+            const elapsedInOverlap = time - activeOverlapRange.start;
+            const overlapRatio = Math.max(0, Math.min(1, elapsedInOverlap / overlapSec));
+            overlapPeerId = prevOverlapItem.id;
+            overlapPeerLocalTime = time - prevOverlapRange.start;
+            overlapCrossInAlpha = overlapRatio;
+            overlapAudioCrossIn = overlapRatio;
+            overlapAudioCrossOut = 1 - overlapRatio;
+          }
+        }
+
         const holdAudioThisFrame = isActivePlaying && audioResumeWaitFramesRef.current > 0;
         const isNearTimelineStart =
           currentItems.length > 0 &&
@@ -1197,6 +1840,12 @@ export function usePreviewEngine({
               count += 1;
             }
           }
+          if (overlapPeerId) {
+            const peerItem = currentItems.find((item) => item.id === overlapPeerId);
+            if (peerItem?.type === 'video' && !peerItem.isMuted && peerItem.volume > 0) {
+              count += 1;
+            }
+          }
 
           if (currentBgm && currentBgm.volume > 0 && time >= currentBgm.delay) {
             const trackTime = time - currentBgm.delay + currentBgm.startPoint;
@@ -1205,17 +1854,26 @@ export function usePreviewEngine({
             }
           }
 
+          const bgmAutoAdjust = useAudioStore.getState().bgmAutoAdjustToTimeline;
+          const bgmEffectiveForCount = resolveBgmClipsEffectivePlayback(
+            currentNarrations.filter((item) => isBgmClipId(item.id)),
+            totalDurationRef.current,
+            { autoAdjust: bgmAutoAdjust },
+          );
           for (const clip of currentNarrations) {
             if (clip.isMuted || clip.volume <= 0) {
               continue;
             }
-            const trimStart = Number.isFinite(clip.trimStart) ? Math.max(0, clip.trimStart) : 0;
-            const trimEnd = Number.isFinite(clip.trimEnd)
-              ? Math.max(trimStart, Math.min(clip.duration, clip.trimEnd))
-              : clip.duration;
-            const playableDuration = Math.max(0, trimEnd - trimStart);
-            const clipTime = time - clip.startTime;
-            if (clipTime >= 0 && clipTime <= playableDuration) {
+            const effective = resolvePipelineClipEffectivePlayback(
+              clip,
+              currentNarrations,
+              totalDurationRef.current,
+              bgmEffectiveForCount,
+              bgmAutoAdjust,
+            );
+            if (effective.isDisabled) continue;
+            const clipTime = time - effective.startTime;
+            if (clipTime >= 0 && clipTime <= effective.effectivePlayableDuration) {
               count += 1;
             }
           }
@@ -1274,7 +1932,15 @@ export function usePreviewEngine({
               }
             } else {
               const trimStart = activeItem.trimStart || 0;
-              const targetTime = trimStart + localTime;
+              const targetTime = resolveVideoSourceTime({ trimStart, localTime, playbackSpeed: activeItem.playbackSpeed });
+              // プレビュー: playbackRate=speed で連続再生。
+              // export: 常に rate=1 連続再生 + ループ側の壁時計 dilation（seek 駆動は静止画化）。
+              applyVideoElementPlaybackRate(
+                activeEl,
+                isActivePlaying
+                  ? resolveVideoElementPlaybackRateForContext(_isExporting, activeItem.playbackSpeed)
+                  : 1,
+              );
               const activeVideoDrift = Math.abs(activeEl.currentTime - targetTime);
               const isAndroidPassiveBoundaryWindow =
                 isAndroidPreviewPlayback
@@ -1287,16 +1953,112 @@ export function usePreviewEngine({
               const isNearTimelineEnd =
                 totalDurationRef.current > 0 &&
                 time >= totalDurationRef.current - 0.05;
-              const safeEndTime = trimStart + Math.max(0, activeItem.duration - 0.001);
+              const safeEndTime = resolveVideoSafeEndSourceTime({ trimStart, timelineDuration: activeItem.duration, playbackSpeed: activeItem.playbackSpeed, trimEnd: activeItem.trimEnd });
+
+              // === デコード停止の検知と復旧（Issue #209）===
+              // previewlog2: preflight readyState4 → 短時間 drawable → readyState1+seeking 再 wedge。
+              // remount が本命。同一要素 hard reset は保険。isActivePlaying に加え isPlayingRef も見る。
+              {
+                const nowStallMs = Date.now();
+                const postExportGuard = exportRanSinceLastPreviewRef.current;
+                const playingForStall =
+                  isActivePlaying || (isPlayingRef.current && !_isExporting);
+                const isDecodeStallCandidate =
+                  playingForStall
+                  && !_isExporting
+                  && !isSeekingRef.current
+                  && !activeEl.error
+                  && isActiveVideoUndrawableForStall({
+                    readyState: activeEl.readyState,
+                    seeking: activeEl.seeking,
+                    paused: activeEl.paused,
+                    videoWidth: activeEl.videoWidth,
+                    videoHeight: activeEl.videoHeight,
+                  });
+                if (isDecodeStallCandidate) {
+                  if (videoDecodeStallSinceRef.current[activeId] === undefined) {
+                    videoDecodeStallSinceRef.current[activeId] = nowStallMs;
+                  }
+                  postExportDrawableStreakRef.current = 0;
+                } else {
+                  delete videoDecodeStallSinceRef.current[activeId];
+                  // remount 未完了の間は guard を落とさない（偽 drawable で clear して再 wedge した実測あり）
+                  if (
+                    postExportGuard
+                    && !postExportNeedsRemountRef.current
+                    && playingForStall
+                    && !_isExporting
+                    && activeEl.readyState >= MIN_VIDEO_READY_STATE_FOR_CURRENT_FRAME
+                    && !activeEl.seeking
+                    && activeEl.videoWidth > 0
+                    && activeEl.videoHeight > 0
+                  ) {
+                    postExportDrawableStreakRef.current += 1;
+                    if (postExportDrawableStreakRef.current >= POST_EXPORT_DRAWABLE_FRAMES_TO_CLEAR_GUARD) {
+                      exportRanSinceLastPreviewRef.current = false;
+                      postExportDrawableStreakRef.current = 0;
+                      logInfo('RENDER', 'preview.postExport.guardCleared', {
+                        videoId: activeId,
+                        reason: 'consecutive drawable frames after export remount',
+                        requiredFrames: POST_EXPORT_DRAWABLE_FRAMES_TO_CLEAR_GUARD,
+                      });
+                    }
+                  }
+                }
+                if (
+                  shouldRecoverDecodeStalledActiveVideo({
+                    isActivePlaying: playingForStall,
+                    isExporting: _isExporting,
+                    isUserSeeking: isSeekingRef.current,
+                    hasError: !!activeEl.error,
+                    readyState: activeEl.readyState,
+                    seeking: activeEl.seeking,
+                    paused: activeEl.paused,
+                    videoWidth: activeEl.videoWidth,
+                    videoHeight: activeEl.videoHeight,
+                    nowMs: nowStallMs,
+                    stallSinceMs: videoDecodeStallSinceRef.current[activeId] ?? null,
+                    lastRecoverAtMs: videoDecodeStallRecoverAtRef.current[activeId] ?? 0,
+                    stallGraceMs: postExportGuard
+                      ? PREVIEW_DECODE_STALL_RECOVER_AFTER_MS_POST_EXPORT
+                      : PREVIEW_DECODE_STALL_RECOVER_AFTER_MS,
+                  })
+                ) {
+                  videoDecodeStallRecoverAtRef.current[activeId] = nowStallMs;
+                  videoRecoveryAttemptsRef.current[activeId] = nowStallMs;
+                  delete videoDecodeStallSinceRef.current[activeId];
+                  // メッセージに時刻を含め DUPLICATE_SUPPRESS(10s) で recover ログが消えないようにする
+                  logInfo('RENDER', `preview.decodeStall.recover@${nowStallMs}`, {
+                    videoId: activeId,
+                    readyState: activeEl.readyState,
+                    seeking: activeEl.seeking,
+                    paused: activeEl.paused,
+                    videoWidth: activeEl.videoWidth,
+                    videoHeight: activeEl.videoHeight,
+                    videoCurrentTime: Math.round(activeEl.currentTime * 10000) / 10000,
+                    reseekTarget: Math.round(targetTime * 10000) / 10000,
+                    localTime: Math.round(localTime * 10000) / 10000,
+                    mode: postExportNeedsRemountRef.current ? 'hard-fallback-needs-remount' : 'hard',
+                    postExportGuard,
+                    needsRemount: postExportNeedsRemountRef.current,
+                  });
+                  videoHardResetAtRef.current[activeId] = nowStallMs;
+                  kickHardResetPreviewVideoElement(activeEl, targetTime);
+                }
+              }
+
               const shouldForceEndFrameAlign =
                 _isExporting &&
                 !isActivePlaying &&
                 isLastTimelineItem &&
                 isNearTimelineEnd;
-              const exportSyncThreshold = getPreviewVideoSyncThreshold(previewPlatformPolicy, {
-                isExporting: _isExporting,
-                hasExportPlayFailure: false,
-              });
+              const exportSyncThreshold = resolveSpeedAwareVideoSyncThresholdSec(
+                getPreviewVideoSyncThreshold(previewPlatformPolicy, {
+                  isExporting: _isExporting,
+                  hasExportPlayFailure: false,
+                }),
+                activeItem.playbackSpeed,
+              );
               const shouldHoldForImageToVideoTransition = shouldHoldFrameForImageToVideoExportTransition({
                 isExporting: _isExporting,
                 isAndroid: platformCapabilities.isAndroid,
@@ -1310,14 +2072,15 @@ export function usePreviewEngine({
                 syncToleranceSec: EXPORT_IMAGE_TO_VIDEO_STABILIZATION_SYNC_TOLERANCE_SEC,
               });
               const hasExportPlayFailure = _isExporting && !!exportPlayFailedRef.current[activeId];
+              // export も native 連続再生。過剰 seek は静止画化するため緩めしきい値のみ補正。
               const needsCorrection =
-                _isExporting &&
-                isActivePlaying &&
-                !isSeekingRef.current &&
-                !activeEl.seeking &&
-                !activeEl.paused &&
-                !hasExportPlayFailure &&
-                Math.abs(activeEl.currentTime - targetTime) > exportSyncThreshold;
+                _isExporting
+                && isActivePlaying
+                && !isSeekingRef.current
+                && !activeEl.seeking
+                && !activeEl.paused
+                && !hasExportPlayFailure
+                && activeVideoDrift > exportSyncThreshold;
 
               if (
                 !_isExporting
@@ -1333,7 +2096,15 @@ export function usePreviewEngine({
               ) {
                 activeEl.pause();
                 ctx.globalAlpha = 1.0;
-                ctx.drawImage(activeEl, 0, 0, ctx.canvas.width, ctx.canvas.height);
+                ctx.save();
+                ctx.filter = resolveMediaBlurFilter(activeItem.blur, ctx.canvas.width, ctx.canvas.height);
+                try {
+                  ctx.drawImage(activeEl, 0, 0, ctx.canvas.width, ctx.canvas.height);
+                } finally {
+                  ctx.restore();
+                  ctx.filter = 'none';
+                  ctx.globalAlpha = 1.0;
+                }
                 didUpdateCanvas = true;
                 holdFrame = true;
                 shouldSkipAndroidPreviewActiveDraw = true;
@@ -1378,6 +2149,8 @@ export function usePreviewEngine({
                 clipLocalTime: localTime,
                 clipDuration: activeItem.duration,
                 trimStart,
+                playbackSpeed: activeItem.playbackSpeed,
+                trimEnd: activeItem.trimEnd,
                 videoCurrentTime: activeEl.currentTime,
                 videoEnded: activeEl.ended,
                 isExporting: _isExporting,
@@ -1509,12 +2282,28 @@ export function usePreviewEngine({
         const shouldSuppressAndroidPreviewClear =
           isAndroidPreviewPlayback
           && holdFrame;
-        const shouldClearCanvas = !shouldSuppressAndroidPreviewClear
-          && (
-            shouldForceStartClear
-            || shouldBlackoutFadeTail
-            || (!holdFrame && !shouldHoldAtTimelineEnd && !shouldGuardNearEnd && !shouldGuardAfterFinalize)
-          );
+        // post-export 中に holdFrame でも黒クリアすると、直前の endClear 黒が保持され黒点滅になる。
+        // Android と同様、描画不能 hold 中はクリアを抑止して前フレームを残す。
+        const shouldSuppressPostExportHoldClear =
+          exportRanSinceLastPreviewRef.current
+          && isActivePlaying
+          && holdFrame
+          && !shouldBlackoutFadeTail;
+        // 判定は utils/previewCanvasClear.ts に集約（apple-safari フレーバーと共通）。
+        // 終端で停止したまま位置・拡大を編集したとき、終端ガードが黒クリアを止めて
+        // 前フレームが背面に残る不具合があったため、描画対象があるフレームでは
+        // ガードよりクリアを優先する。
+        const shouldClearCanvas = shouldClearPreviewCanvas({
+          suppressAndroidPreviewClear: shouldSuppressAndroidPreviewClear,
+          suppressPostExportHoldClear: shouldSuppressPostExportHoldClear,
+          forceStartClear: shouldForceStartClear,
+          blackoutFadeTail: shouldBlackoutFadeTail,
+          holdFrame,
+          holdAtTimelineEnd: shouldHoldAtTimelineEnd,
+          guardNearEnd: shouldGuardNearEnd,
+          guardAfterFinalize: shouldGuardAfterFinalize,
+          hasActiveItem: activeIndex !== -1,
+        });
 
         if (shouldClearCanvas) {
           const hasExplicitFadeToBlack = activeIndex !== -1 && !!currentItems[activeIndex]?.fadeOut;
@@ -1647,14 +2436,15 @@ export function usePreviewEngine({
           }
         }
 
-        Object.keys(mediaElementsRef.current).forEach((id) => {
-          if (id === 'bgm' || id.startsWith('narration:')) return;
-
+        // タイムライン配列順に処理する（マウント順の Object.keys だと並べ替え後に
+        // ディゾルブの描画順が逆転し、前クリップ(peer)が次クリップの上へ被さる）。
+        // 配列順なら peer（activeIndex-1）が先に下層へ描かれ、active が上に重なる。
+        currentItems.forEach((conf) => {
+          const id = conf.id;
           const element = mediaElementsRef.current[id];
           const gainNode = gainNodesRef.current[id];
-          const conf = currentItems.find((v) => v.id === id);
 
-          if (!element || !conf) return;
+          if (!element) return;
 
           if (id === activeId) {
             const shouldStabilizeImageToVideoTransition =
@@ -1667,15 +2457,25 @@ export function usePreviewEngine({
               });
             if (conf.type === 'video') {
               const videoEl = element as HTMLVideoElement;
-              const targetTime = (conf.trimStart || 0) + localTime;
+              const targetTime = resolveVideoSourceTime({ trimStart: conf.trimStart || 0, localTime, playbackSpeed: conf.playbackSpeed });
+              // プレビュー: rate=speed。export: rate=1 + ループ壁時計 dilation。
+              if (isActivePlaying) {
+                applyVideoElementPlaybackRate(
+                  videoEl,
+                  resolveVideoElementPlaybackRateForContext(_isExporting, conf.playbackSpeed),
+                );
+              }
               const activeVideoDrift = Math.abs(videoEl.currentTime - targetTime);
               const hasExportPlayFailure = _isExporting && !!exportPlayFailedRef.current[id];
-              const syncThreshold = shouldStabilizeImageToVideoTransition
+              const baseSyncThreshold = shouldStabilizeImageToVideoTransition
                 ? 0.01
                 : getPreviewVideoSyncThreshold(previewPlatformPolicy, {
                   isExporting: _isExporting,
                   hasExportPlayFailure,
                 });
+              const syncThreshold = shouldStabilizeImageToVideoTransition
+                ? baseSyncThreshold
+                : resolveSpeedAwareVideoSyncThresholdSec(baseSyncThreshold, conf.playbackSpeed);
 
               if (isActivePlaying && activeVideoIdRef.current !== id) {
                 activeVideoIdRef.current = id;
@@ -1710,6 +2510,8 @@ export function usePreviewEngine({
                   clipLocalTime: localTime,
                   clipDuration: conf.duration,
                   trimStart: conf.trimStart || 0,
+                  playbackSpeed: conf.playbackSpeed,
+                  trimEnd: conf.trimEnd,
                   videoCurrentTime: videoEl.currentTime,
                   videoEnded: videoEl.ended,
                   isExporting: _isExporting,
@@ -1762,13 +2564,23 @@ export function usePreviewEngine({
                   ) {
                     videoEl.currentTime = targetTime;
                   }
-                if (
-                  !shouldStabilizeImageToVideoTransition &&
-                  videoEl.paused &&
-                  videoEl.readyState >= 1 &&
-                  !shouldHoldVideoAtClipEnd &&
-                  !hasExportPlayFailure
-                ) {
+                const msSinceHardReset = Date.now() - (videoHardResetAtRef.current[id] ?? 0);
+                const suppressPlayAfterHardReset =
+                  msSinceHardReset < POST_EXPORT_PLAY_SUPPRESS_AFTER_HARD_RESET_MS;
+                // seeking 固着中や hard reset 直後の play() は decoder を再 wedge させる（Issue #209 ログ）。
+                const canRequestPlay =
+                  !shouldStabilizeImageToVideoTransition
+                  && videoEl.paused
+                  && videoEl.readyState >= 1
+                  && !shouldHoldVideoAtClipEnd
+                  && !hasExportPlayFailure
+                  && !isVideoSeeking
+                  && !suppressPlayAfterHardReset
+                  && !(
+                    exportRanSinceLastPreviewRef.current
+                    && videoEl.readyState < MIN_VIDEO_READY_STATE_FOR_CURRENT_FRAME
+                  );
+                if (canRequestPlay) {
                   const canPlayAndroidPreviewActiveVideoAfterDraw =
                     isAndroidPreviewPlayback
                     && !isVideoSeeking
@@ -1790,14 +2602,31 @@ export function usePreviewEngine({
                         delete exportFallbackSeekAtRef.current[id];
                       }
                     }).catch((err) => {
-                      if (_isExporting && !exportPlayFailedRef.current[id]) {
-                        exportPlayFailedRef.current[id] = true;
-                        exportFallbackSeekAtRef.current[id] = 0;
-                        logWarn('RENDER', 'エクスポート中の動画再生開始に失敗。シーク同期フォールバックへ切替', {
+                      if (_isExporting) {
+                        if (!exportPlayFailedRef.current[id]) {
+                          exportPlayFailedRef.current[id] = true;
+                          exportFallbackSeekAtRef.current[id] = 0;
+                          logWarn('RENDER', 'エクスポート中の動画再生開始に失敗。シーク同期フォールバックへ切替', {
+                            videoId: id,
+                            error: err instanceof Error ? err.message : String(err),
+                          });
+                        }
+                        return;
+                      }
+                      // preview では一発失敗で区間が paused のまま固まらないよう retry へ繋ぐ。
+                      const nowMs = Date.now();
+                      if (nowMs - (previewPlayFailureLogAtRef.current[id] ?? 0) > 2000) {
+                        previewPlayFailureLogAtRef.current[id] = nowMs;
+                        logWarn('RENDER', 'preview.play.failed: retrying', {
                           videoId: id,
                           error: err instanceof Error ? err.message : String(err),
                         });
                       }
+                      requestVideoPlayWithRetry(videoEl, () =>
+                        isPlayingRef.current
+                        && !isSeekingRef.current
+                        && loopIdRef.current === currentLoopId,
+                      );
                     });
                   }
                 }
@@ -1851,16 +2680,21 @@ export function usePreviewEngine({
                       const lastSeekAtMs = androidPreviewLastSeekAtRef.current[id] || 0;
                       const sinceLastSeekMs = now - lastSeekAtMs;
                       const segmentRecoveryKey = `${activeIndex}:${id}`;
-                      const alreadyRecoveredSegment =
-                        androidPreviewRecoveredSegmentRef.current[id] === segmentRecoveryKey;
-                      // recovery seek は Android passive preview の最後の手段で、1 segment あたり 1 回だけ許可する。
+                      const segmentRecoveryState = androidPreviewRecoveredSegmentRef.current[id];
+                      const segmentRecoverySeekCount =
+                        segmentRecoveryState?.key === segmentRecoveryKey
+                          ? segmentRecoveryState.count
+                          : 0;
+                      // recovery seek は Android passive preview の最後の手段。最低 1 秒間隔を守りつつ、
+                      // drift が解消しない限り 1 segment あたり最大 N 回まで再試行する
+                      // (1 回限りだと、その seek 自体が失敗したとき区間まるごとフリーズする)。
                       if (
                         localTime >= 0
                         &&
                         sinceLastSeekMs >= PREVIEW_ANDROID_RECOVERY_MIN_INTERVAL_MS
                         && activeVideoDrift >= PREVIEW_ANDROID_RECOVERY_DRIFT_THRESHOLD_SEC
                         && localTime > PREVIEW_ANDROID_RECOVERY_SKIP_AFTER_BOUNDARY_SEC
-                        && !alreadyRecoveredSegment
+                        && segmentRecoverySeekCount < PREVIEW_ANDROID_RECOVERY_MAX_SEEKS_PER_SEGMENT
                       ) {
                         maybeAssignAndroidPreviewSeek({
                           videoEl,
@@ -1898,6 +2732,72 @@ export function usePreviewEngine({
                   }
                   primePreviewAudioOnlyTracksAtTimeRef.current(currentTimeRef.current);
                 }
+
+                // stall watchdog: seeking のまま戻らない / readyState が上がらないデコーダ固着は、
+                // Android recovery (`!seeking` ガード付き) では一切叩き起こせないため、
+                // 一定時間継続したら currentTime の割り込み再代入でシークを再発行する (PC / Android 共通)。
+                if (!_isExporting) {
+                  const watchdogNowMs = Date.now();
+                  const stallStates = videoStallWatchdogRef.current;
+                  const isStalledNow =
+                    videoEl.seeking
+                    || videoEl.readyState < MIN_VIDEO_READY_STATE_FOR_CURRENT_FRAME;
+                  if (!isStalledNow) {
+                    if (stallStates[id]) {
+                      delete stallStates[id];
+                    }
+                  } else {
+                    let stallState = stallStates[id];
+                    // 前回評価から間が空いていたら (境界跨ぎ / タブ非表示など) 計測をやり直す。
+                    if (
+                      !stallState
+                      || watchdogNowMs - stallState.lastSeenAtMs > PREVIEW_STALL_STATE_CONTINUITY_MS
+                    ) {
+                      stallState = {
+                        stalledSinceMs: watchdogNowMs,
+                        lastKickAtMs: 0,
+                        kickCount: 0,
+                        lastSeenAtMs: watchdogNowMs,
+                      };
+                      stallStates[id] = stallState;
+                    }
+                    stallState.lastSeenAtMs = watchdogNowMs;
+                    const stallKickDecision = getStandardPreviewStallKickDecision({
+                      isExporting: _isExporting,
+                      isActivePlaying,
+                      isUserSeeking,
+                      videoSeeking: videoEl.seeking,
+                      videoReadyState: videoEl.readyState,
+                      videoHasError: !!videoEl.error,
+                      stalledForMs: watchdogNowMs - stallState.stalledSinceMs,
+                      sinceLastKickMs: stallState.lastKickAtMs === 0
+                        ? Number.POSITIVE_INFINITY
+                        : watchdogNowMs - stallState.lastKickAtMs,
+                    });
+                    if (stallKickDecision.shouldKick) {
+                      stallState.lastKickAtMs = watchdogNowMs;
+                      stallState.kickCount += 1;
+                      // Android recovery seek の最低間隔判定とも整合させる。
+                      androidPreviewLastSeekAtRef.current[id] = watchdogNowMs;
+                      const currentTimeBeforeKick = videoEl.currentTime;
+                      try {
+                        videoEl.currentTime = targetTime;
+                        logWarn('RENDER', 'preview.stall.watchdog.kick', {
+                          videoId: id,
+                          reason: stallKickDecision.reason,
+                          kickCount: stallState.kickCount,
+                          stalledForMs: watchdogNowMs - stallState.stalledSinceMs,
+                          targetTime,
+                          currentTimeBefore: currentTimeBeforeKick,
+                          readyState: videoEl.readyState,
+                          seeking: videoEl.seeking,
+                        });
+                      } catch {
+                        /* ignore */
+                      }
+                    }
+                  }
+                }
               } else if (!isActivePlaying && !isUserSeeking) {
                 if (!videoEl.paused) {
                   videoEl.pause();
@@ -1924,20 +2824,85 @@ export function usePreviewEngine({
               isVideo
               && id === activeId
               && shouldSkipAndroidPreviewActiveDraw;
+            // fade region 中は canvas を毎フレーム黒クリアするため holdFrame で前フレームを残せない。
+            // デコーダ固着で実フレームが無いときは、直前の非黒スナップショットに fade alpha を
+            // 掛けて描画し、ブラックアウト固着を防ぐ。
+            const fadeStallSnapshot = fadeStallSnapshotRef.current;
+            const shouldUseFadeStallSnapshot =
+              isVideo
+              && id === activeId
+              && !shouldSkipVideoDrawForAndroidHold
+              && shouldDrawFadeStallSnapshotFrame({
+                isExporting: _isExporting,
+                isVideoDrawable:
+                  isVideoReady && videoEl.videoWidth > 0 && videoEl.videoHeight > 0,
+                isInFadeRegion,
+                shouldBlackoutFadeTail,
+                activeVideoId: activeId,
+                snapshotVideoId: fadeStallSnapshot.videoId,
+                snapshotWidth: fadeStallSnapshot.canvas?.width ?? 0,
+                snapshotHeight: fadeStallSnapshot.canvas?.height ?? 0,
+              });
+            const stallSnapshotCanvas = shouldUseFadeStallSnapshot
+              ? fadeStallSnapshot.canvas
+              : null;
 
-            if (isReady && !shouldSkipVideoDrawForFadeTail && !shouldSkipVideoDrawForAndroidHold) {
-              const elemW = isVideo ? videoEl.videoWidth : imgEl.naturalWidth;
-              const elemH = isVideo ? videoEl.videoHeight : imgEl.naturalHeight;
+            if (
+              (isReady || stallSnapshotCanvas)
+              && !shouldSkipVideoDrawForFadeTail
+              && !shouldSkipVideoDrawForAndroidHold
+            ) {
+              const elemW = stallSnapshotCanvas
+                ? stallSnapshotCanvas.width
+                : isVideo ? videoEl.videoWidth : imgEl.naturalWidth;
+              const elemH = stallSnapshotCanvas
+                ? stallSnapshotCanvas.height
+                : isVideo ? videoEl.videoHeight : imgEl.naturalHeight;
               if (elemW && elemH) {
                 const scaleFactor = conf.scale || 1.0;
                 const userX = conf.positionX || 0;
                 const userY = conf.positionY || 0;
+                const rotationDeg = normalizeRotation(conf.rotation);
 
-                const baseScale = Math.min(ctx.canvas.width / elemW, ctx.canvas.height / elemH);
+                // 90/270 度回転では素材の縦横がキャンバス上で入れ替わるため、
+                // fit 計算には回転後の実効寸法を渡す（回転しても cover/contain が成立する）。
+                const fitDims = resolveRotatedFitDimensions(elemW, elemH, rotationDeg);
+
+                // 縦(9:16)キャンバスは横素材を「縦フレームを埋める」cover 配置、
+                // 横(16:9)キャンバスは従来どおり contain。Canvas 寸法から向きを判定する。
+                const baseScale = resolveMediaBaseScale({
+                  canvasWidth: ctx.canvas.width,
+                  canvasHeight: ctx.canvas.height,
+                  elementWidth: fitDims.width,
+                  elementHeight: fitDims.height,
+                  mode: ctx.canvas.height > ctx.canvas.width ? 'cover' : 'contain',
+                });
+                const renderScale = baseScale * scaleFactor;
+                const rawDrawSource = (stallSnapshotCanvas ?? element) as CanvasImageSource;
+                const blurPixels = resolveMediaBlurPixels(
+                  conf.blur,
+                  ctx.canvas.width,
+                  ctx.canvas.height,
+                );
+                const drawSource = !isVideo && blurPixels > 0
+                  ? prepareUniformMediaBlurSource(
+                      rawDrawSource,
+                      elemW,
+                      elemH,
+                      blurPixels,
+                      renderScale,
+                    )
+                  : rawDrawSource;
 
                 ctx.save();
+                ctx.filter = isVideo
+                  ? resolveMediaBlurFilter(conf.blur, ctx.canvas.width, ctx.canvas.height)
+                  : 'none';
                 ctx.translate(ctx.canvas.width / 2 + userX, ctx.canvas.height / 2 + userY);
-                ctx.scale(baseScale * scaleFactor, baseScale * scaleFactor);
+                if (rotationDeg !== 0) {
+                  ctx.rotate((rotationDeg * Math.PI) / 180);
+                }
+                ctx.scale(renderScale, renderScale);
 
                 let alpha = 1.0;
                 let fadeInDur = conf.fadeIn ? (conf.fadeInDuration || 1.0) : 0;
@@ -1957,10 +2922,40 @@ export function usePreviewEngine({
                   alpha = remaining / fadeOutDur;
                 }
 
+                // ディゾルブ(重ねる): 前クリップの上へクロスフェードで重なる
+                if (id === activeId && overlapCrossInAlpha !== null) {
+                  alpha *= overlapCrossInAlpha;
+                }
                 ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
                 try {
-                  ctx.drawImage(element as CanvasImageSource, -elemW / 2, -elemH / 2, elemW, elemH);
+                  ctx.drawImage(
+                    drawSource,
+                    -elemW / 2,
+                    -elemH / 2,
+                    elemW,
+                    elemH,
+                  );
                   didUpdateCanvas = true;
+                  if (isVideo && id === activeId && !_isExporting) {
+                    if (stallSnapshotCanvas) {
+                      const nowMs = Date.now();
+                      if (
+                        nowMs - (fadeStallHoldLogAtRef.current[id] ?? 0)
+                        >= PREVIEW_FADE_STALL_HOLD_LOG_INTERVAL_MS
+                      ) {
+                        fadeStallHoldLogAtRef.current[id] = nowMs;
+                        logInfo('RENDER', 'preview.fade.stallSnapshotHold', {
+                          videoId: id,
+                          readyState: videoEl.readyState,
+                          seeking: videoEl.seeking,
+                          timelineTime: time,
+                          snapshotAgeMs: nowMs - fadeStallSnapshot.capturedAtMs,
+                        });
+                      }
+                    } else {
+                      captureFadeStallSnapshot(id, videoEl, ctx.canvas.width, ctx.canvas.height);
+                    }
+                  }
                 } finally {
                   if (
                     shouldPlayAndroidPreviewActiveVideoAfterDraw
@@ -1976,6 +2971,7 @@ export function usePreviewEngine({
                     );
                   }
                   ctx.restore();
+                  ctx.filter = 'none';
                   ctx.globalAlpha = 1.0;
                 }
               }
@@ -1996,6 +2992,10 @@ export function usePreviewEngine({
                   const remaining = conf.duration - localTime;
                   vol *= remaining / fadeOutDur;
                 }
+                // ディゾルブ(重ねる): 音声もクロスフェードイン
+                if (overlapAudioCrossIn !== null) {
+                  vol *= overlapAudioCrossIn;
+                }
 
                 if (
                   !hasAudioNode &&
@@ -2004,6 +3004,7 @@ export function usePreviewEngine({
                     isExporting: _isExporting,
                     audibleSourceCount: vol > 0 ? activePreviewAudioSourceCount : 0,
                     desiredVolume: vol,
+                    baseVolume: conf.isMuted ? 0 : conf.volume,
                     sourceType: 'video',
                   }) === 'webaudio'
                 ) {
@@ -2018,13 +3019,12 @@ export function usePreviewEngine({
                   desiredVolume: vol,
                   audibleSourceCount: vol > 0 ? activePreviewAudioSourceCount : 0,
                   isExporting: _isExporting,
+                  baseVolume: conf.isMuted ? 0 : conf.volume,
                 });
 
-                if (outputMode === 'native' && hasAudioNode) {
-                  detachAudioNode(id);
-                  hasAudioNode = false;
-                }
-
+                // 経路ラッチ（getPreviewAudioOutputMode 参照）により、ノードを持つ要素は
+                // 再生中に native へ戻らない。ここで detach すると 100% を跨ぐ音量変更のたびに
+                // メディアパイプライン再構成が走りプレビューがカクつくため、rAF 内では剥がさない。
                 const effectiveGain = outputMode === 'native' ? 0 : vol;
                 if (currentGainNode && audioCtxRef.current) {
                   const currentGain = currentGainNode.gain.value;
@@ -2049,6 +3049,101 @@ export function usePreviewEngine({
               }
             }
           } else {
+            // === ディゾルブ(重ねる)中の前クリップ(peer)処理 ===
+            // overlap 窓では前クリップを描画（下層）・再生継続し、音声をフェードアウトする。
+            // 通常の inactive 処理（pause / prewarm / reset）はスキップする。
+            if (id === overlapPeerId && overlapPeerLocalTime !== null) {
+              const peerIsVideo = conf.type === 'video';
+              const peerVideoEl = element as HTMLVideoElement;
+              const peerImageEl = element as HTMLImageElement;
+              if (peerIsVideo && isActivePlaying && peerVideoEl.paused && !peerVideoEl.seeking && peerVideoEl.readyState >= 2) {
+                peerVideoEl.play().catch(() => { /* ignore */ });
+              }
+              if (peerIsVideo && !isActivePlaying) {
+                const peerTarget = resolveVideoSourceTime({ trimStart: conf.trimStart || 0, localTime: overlapPeerLocalTime, playbackSpeed: conf.playbackSpeed });
+                if (
+                  peerVideoEl.readyState >= MIN_VIDEO_READY_STATE_FOR_SEEK
+                  && !peerVideoEl.seeking
+                  && Math.abs(peerVideoEl.currentTime - peerTarget) > 0.3
+                ) {
+                  try { peerVideoEl.currentTime = peerTarget; } catch { /* ignore */ }
+                }
+              }
+              const peerReady = peerIsVideo
+                ? peerVideoEl.readyState >= MIN_VIDEO_READY_STATE_FOR_CURRENT_FRAME && peerVideoEl.videoWidth > 0
+                : peerImageEl.naturalWidth > 0;
+              if (peerReady) {
+                const peerW = peerIsVideo ? peerVideoEl.videoWidth : peerImageEl.naturalWidth;
+                const peerH = peerIsVideo ? peerVideoEl.videoHeight : peerImageEl.naturalHeight;
+                if (peerW && peerH) {
+                  const peerRotationDeg = normalizeRotation(conf.rotation);
+                  const peerFitDims = resolveRotatedFitDimensions(peerW, peerH, peerRotationDeg);
+                  const peerBase = resolveMediaBaseScale({
+                    canvasWidth: ctx.canvas.width,
+                    canvasHeight: ctx.canvas.height,
+                    elementWidth: peerFitDims.width,
+                    elementHeight: peerFitDims.height,
+                    mode: ctx.canvas.height > ctx.canvas.width ? 'cover' : 'contain',
+                  });
+                  const peerRenderScale = peerBase * (conf.scale || 1);
+                  const peerBlurPixels = resolveMediaBlurPixels(
+                    conf.blur,
+                    ctx.canvas.width,
+                    ctx.canvas.height,
+                  );
+                  const peerDrawSource = !peerIsVideo && peerBlurPixels > 0
+                    ? prepareUniformMediaBlurSource(
+                        element as CanvasImageSource,
+                        peerW,
+                        peerH,
+                        peerBlurPixels,
+                        peerRenderScale,
+                      )
+                    : element as CanvasImageSource;
+                  ctx.save();
+                  ctx.filter = peerIsVideo
+                    ? resolveMediaBlurFilter(conf.blur, ctx.canvas.width, ctx.canvas.height)
+                    : 'none';
+                  ctx.translate(
+                    ctx.canvas.width / 2 + (conf.positionX || 0),
+                    ctx.canvas.height / 2 + (conf.positionY || 0),
+                  );
+                  if (peerRotationDeg !== 0) {
+                    ctx.rotate((peerRotationDeg * Math.PI) / 180);
+                  }
+                  ctx.scale(peerRenderScale, peerRenderScale);
+                  ctx.globalAlpha = 1.0;
+                  try {
+                    ctx.drawImage(peerDrawSource, -peerW / 2, -peerH / 2, peerW, peerH);
+                    didUpdateCanvas = true;
+                  } catch {
+                    /* ignore */
+                  } finally {
+                    ctx.restore();
+                    ctx.filter = 'none';
+                    ctx.globalAlpha = 1.0;
+                  }
+                }
+              }
+              if (peerIsVideo) {
+                const peerGainNode = gainNodesRef.current[id];
+                const peerHasNode = !!sourceNodesRef.current[id];
+                let peerVol = (conf.isMuted ? 0 : conf.volume) * overlapAudioCrossOut;
+                if (!isActivePlaying || holdAudioThisFrame) peerVol = 0;
+                const peerMode = applyPreviewAudioOutputState(previewPlatformPolicy, peerVideoEl, {
+                  hasAudioNode: peerHasNode,
+                  desiredVolume: peerVol,
+                  audibleSourceCount: peerVol > 0 ? activePreviewAudioSourceCount : 0,
+                  isExporting: _isExporting,
+                  baseVolume: conf.isMuted ? 0 : conf.volume,
+                });
+                const peerGainValue = peerMode === 'native' ? 0 : peerVol;
+                if (peerGainNode && audioCtxRef.current) {
+                  peerGainNode.gain.setTargetAtTime(peerGainValue, audioCtxRef.current.currentTime, 0.05);
+                }
+              }
+              return;
+            }
             if (conf.type === 'video') {
               const videoEl = element as HTMLVideoElement;
               const hasVideoAudioNode = !!sourceNodesRef.current[id];
@@ -2108,6 +3203,8 @@ export function usePreviewEngine({
                 videoEl.preload = 'metadata';
               }
 
+              // 非アクティブは等倍に戻し、次クリップ active 化時の rate 残留を防ぐ
+              applyVideoElementPlaybackRate(videoEl, 1);
               if (!shouldKeepVideoPrewarmed && !avoidPausePlayForInactive && !videoEl.paused) {
                 videoEl.pause();
                 if (
@@ -2145,11 +3242,71 @@ export function usePreviewEngine({
         const exportFrameTiming = (_isExporting && exportDurationAlignment && exportFrameIndex !== null && exportFrameIndex < exportDurationAlignment.frameCount)
           ? getExportFrameTiming(exportDurationAlignment, FPS, exportFrameIndex)
           : null;
-        if (currentCaptionSettings.enabled && currentCaptions.length > 0) {
+        // === クリップ間トランジション描画（standard 限定機能・タイムライン長は不変） ===
+        // ディゾルブ: 現クリップの終端 d 秒で次クリップのフレームを重ねる
+        // フェード(黒/白): 境界の前後 d/2 秒で色板をディップさせる
+        if (activeId) {
+          const transitionActiveIndex = currentItems.findIndex((item) => item.id === activeId);
+          const transitionActiveItem = transitionActiveIndex >= 0 ? currentItems[transitionActiveIndex] : null;
+          const transitionActiveRange = transitionActiveItem
+            ? timelineRanges.get(transitionActiveItem.id)
+            : undefined;
+          if (transitionActiveItem && transitionActiveRange) {
+            const drawTransitionColorOverlay = (color: string, alpha: number) => {
+              const clamped = Math.max(0, Math.min(1, alpha));
+              if (clamped <= 0) return;
+              ctx.save();
+              ctx.globalAlpha = clamped;
+              ctx.fillStyle = color;
+              ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+              ctx.restore();
+              ctx.globalAlpha = 1.0;
+              didUpdateCanvas = true;
+            };
+
+            // フェード(黒/白)のディップのみ（ディゾルブは overlap 方式で peer/active 描画に統合済み）
+            const outgoing = transitionActiveItem.transitionToNext;
+            if (outgoing && transitionActiveIndex < currentItems.length - 1) {
+              const overlay = getOutgoingTransitionOverlay(outgoing, transitionActiveRange.end - time);
+              if (overlay) {
+                drawTransitionColorOverlay(overlay.color, overlay.alpha);
+              }
+            }
+
+            const transitionPrevItem = transitionActiveIndex > 0
+              ? currentItems[transitionActiveIndex - 1]
+              : null;
+            const incoming = transitionPrevItem?.transitionToNext;
+            if (incoming) {
+              const overlayIn = getIncomingTransitionOverlay(incoming, time - transitionActiveRange.start);
+              if (overlayIn) {
+                drawTransitionColorOverlay(overlayIn.color, overlayIn.alpha);
+              }
+            }
+          }
+        }
+
+        // === キャプション抜きフレームのスナップショット ===
+        // キャプション設定のミニプレビューは「現在フレームへ設定中のキャプションを重ねて」
+        // 見た目を確かめる。ここでメインプレビューの canvas をそのまま転写元にすると
+        // **既に焼き込まれたキャプションの上へもう 1 枚描く**ことになり、文字が二重に見える
+        // （サイズ変更時に前のサイズが残る／削除したはずの文字が残る）。
+        // そのため、キャプションを描く直前の状態を控えておき、ミニプレビューはこちらを使う。
+        if (!_isExporting && captionFreeSnapshotRef) {
+          captureCaptionFreeSnapshot(ctx, captionFreeSnapshotRef.current);
+        }
+
+        // エンドロール区間ではキャプションを表示しない（映像に付随するものなので）。
+        // どのみち後段のエンドロール描画が全面を覆うが、無駄なグリフ生成を避ける。
+        if (!isEndrollFrame && currentCaptionSettings.enabled && currentCaptions.length > 0) {
           const activeCaptions = currentCaptions.filter(
             (c) => isCaptionActiveAtTime(c, time),
           );
           for (const activeCaption of activeCaptions) {
+            // 複数行テキストは時分割（文字数比で配分した 1 行）を順次表示する。
+            // 行間ギャップ（sequentialGapSec）中は何も描画しない
+            const displaySegment = resolveCaptionDisplaySegment(activeCaption, time);
+            if (!displaySegment) continue;
             if (_isExporting && exportFrameTiming && time <= 3) {
               logInfo('RENDER', '[DIAG-CAPTION-EXPORT-TIMING]', {
                 frameIndex: exportFrameIndex,
@@ -2161,42 +3318,39 @@ export function usePreviewEngine({
                 isActive: isCaptionActiveAtTime(activeCaption, time),
               });
             }
-            // fontSize は 1080p export を基準にした絶対 px (medium = 7.41% of 1080)。
-            // 解像度に応じて captionScale で按分するため、SNS 等で異なるサイズの画面で
-            // 再生されても「フレームに対する文字の比率」は常に同じになる (WYSIWYG)。
-            // 各段階 ~1.4 倍ずつ拡大する読みやすさ重視のサイズスケール。
-            const fontSizeMap = { small: 56, medium: 80, large: 112, xlarge: 148 };
-            const effectiveFontSizeKey = activeCaption.overrideFontSize ?? currentCaptionSettings.fontSize;
-            const baseFontSize = fontSizeMap[effectiveFontSizeKey];
+            // fontSize は 1080p export を基準にした絶対 px (medium = 7.41% of 短辺 1080)。
+            // 短辺基準で按分するため、横 16:9 / 縦 9:16 でも「フレーム短辺に対する文字の比率」が揃う (WYSIWYG)。
+            // 高さだけを基準にすると縦画面で文字が約 1.78 倍になり見づらくなる。
+            // プリセット + 一括カスタム値（fontSizeCustom）の解決は captionStyle.ts に集約。
+            const baseFontSize = resolveCaptionBaseFontSize(activeCaption, currentCaptionSettings);
 
             // プレビューは 720p、エクスポートは 1080p で同じ canvas を使い回すため、
-            // 1080p を基準にスケールしておくと「プレビューで見たまま export される (WYSIWYG)」になる。
-            // 720p プレビュー時は fontSize/padding/stroke/blur を 0.667 倍に縮小し、
-            // export と同じキャンバス高さ比率で配置する。
-            const CAPTION_REFERENCE_HEIGHT = 1080;
-            const captionScale = Math.max(0.1, ctx.canvas.height / CAPTION_REFERENCE_HEIGHT);
+            // 短辺 1080 を基準にスケールすると「プレビューで見たまま export される (WYSIWYG)」になる。
+            // 720p プレビュー時は fontSize/padding/stroke/blur を 0.667 倍に縮小する。
+            const captionScale = resolveCaptionLayoutScale(ctx.canvas.width, ctx.canvas.height);
             const fontSize = Math.max(1, baseFontSize * captionScale);
 
-            const fontFamilyMap = {
-              gothic: 'sans-serif',
-              mincho: '"游明朝", "Yu Mincho", "ヒラギノ明朝 ProN", "Hiragino Mincho ProN", serif',
-            };
             const effectiveFontStyle = activeCaption.overrideFontStyle ?? currentCaptionSettings.fontStyle;
-            const fontFamily = fontFamilyMap[effectiveFontStyle];
+            const fontFamily = resolveCaptionFontFamily(effectiveFontStyle);
 
-            const effectivePosition = activeCaption.overridePosition ?? currentCaptionSettings.position;
+            // 位置はプリセット（上中下）+ 一括カスタム XY（positionCustom）を解決
             const padding = 50 * captionScale;
-            let y: number;
-            if (effectivePosition === 'top') {
-              y = padding + fontSize / 2;
-            } else if (effectivePosition === 'center') {
-              y = ctx.canvas.height / 2;
-            } else {
-              y = ctx.canvas.height - padding - fontSize / 2;
-            }
+            const captionAnchor = resolveCaptionAnchor(activeCaption, currentCaptionSettings, {
+              canvasWidth: ctx.canvas.width,
+              canvasHeight: ctx.canvas.height,
+              fontSize,
+              padding,
+            });
+            const y = captionAnchor.y;
 
-            const captionDuration = activeCaption.endTime - activeCaption.startTime;
-            const captionLocalTime = time - activeCaption.startTime;
+            // フェード基準区間: 既定はカード全体（最初の行の頭・最後の行の尻）。
+            // 時分割 + sequentialFadeMode='line' のときは行区間ごとにフェードする
+            const useLineFadeBasis = displaySegment.isSequential
+              && activeCaption.sequentialFadeMode === 'line';
+            const fadeBasisStart = useLineFadeBasis ? displaySegment.startTime : activeCaption.startTime;
+            const fadeBasisEnd = useLineFadeBasis ? displaySegment.endTime : activeCaption.endTime;
+            const captionDuration = fadeBasisEnd - fadeBasisStart;
+            const captionLocalTime = time - fadeBasisStart;
 
             const useFadeIn = activeCaption.overrideFadeIn !== undefined
               ? activeCaption.overrideFadeIn === 'on'
@@ -2205,12 +3359,23 @@ export function usePreviewEngine({
               ? activeCaption.overrideFadeOut === 'on'
               : currentCaptionSettings.bulkFadeOut;
 
-            const fadeInDur = activeCaption.overrideFadeIn === 'on' && activeCaption.overrideFadeInDuration !== undefined
+            let fadeInDur = activeCaption.overrideFadeIn === 'on' && activeCaption.overrideFadeInDuration !== undefined
               ? activeCaption.overrideFadeInDuration
               : (currentCaptionSettings.bulkFadeInDuration || 1.0);
-            const fadeOutDur = activeCaption.overrideFadeOut === 'on' && activeCaption.overrideFadeOutDuration !== undefined
+            let fadeOutDur = activeCaption.overrideFadeOut === 'on' && activeCaption.overrideFadeOutDuration !== undefined
               ? activeCaption.overrideFadeOutDuration
               : (currentCaptionSettings.bulkFadeOutDuration || 1.0);
+
+            // 行ごとフェードでは短い行区間をフェードが食い潰さないよう按分クランプする
+            if (useLineFadeBasis && captionDuration > 0) {
+              const inEffective = useFadeIn ? fadeInDur : 0;
+              const outEffective = useFadeOut ? fadeOutDur : 0;
+              if (inEffective + outEffective > captionDuration) {
+                const ratio = captionDuration / (inEffective + outEffective);
+                fadeInDur *= ratio;
+                fadeOutDur *= ratio;
+              }
+            }
 
             let fadeInAlpha = 1.0;
             let fadeOutAlpha = 1.0;
@@ -2230,22 +3395,48 @@ export function usePreviewEngine({
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
 
+            // 個別値が未設定の項目だけ一括設定へフォールバックする。
+            const glyphStyle = resolveCaptionGlyphStyle(activeCaption, currentCaptionSettings);
             // strokeWidth / blur も fontSize と同じスケールで縮小し、プレビュー/export で太さの比率を保つ。
-            const scaledStrokeWidth = Math.max(0, currentCaptionSettings.strokeWidth * captionScale);
-            const blurStrength = Math.max(0, currentCaptionSettings.blur * captionScale);
-            const centerX = ctx.canvas.width / 2;
+            const scaledStrokeWidth = glyphStyle.strokeWidth * captionScale;
+            const blurStrength = glyphStyle.blur * captionScale;
+            const centerX = captionAnchor.x;
 
             // フェード時の輪郭残りを防ぐため、stroke+fill を 1 枚のオフスクリーン Canvas に
             // 100% の不透明度で合成してから、メインキャンバスへ globalAlpha 付きで転写する。
             const glyphCanvas = createCaptionGlyphCanvas({
-              text: activeCaption.text,
+              text: displaySegment.text,
               font: `bold ${fontSize}px ${fontFamily}`,
-              fillColor: currentCaptionSettings.fontColor,
-              strokeColor: currentCaptionSettings.strokeColor,
+              fillColor: glyphStyle.fontColor,
+              strokeColor: glyphStyle.strokeColor,
               strokeWidth: scaledStrokeWidth,
             });
             const glyphW = glyphCanvas.width;
             const glyphH = glyphCanvas.height;
+
+            // 背景帯は文字の下に敷く（個別 override > 一括設定。既定 OFF）
+            const backgroundStyle = resolveCaptionBackgroundStyle(
+              activeCaption,
+              currentCaptionSettings,
+            );
+            if (
+              drawCaptionBackgroundBand(ctx, {
+                centerX,
+                centerY: y,
+                glyphWidth: glyphW,
+                glyphHeight: glyphH,
+                fontSize,
+                fadeAlpha: alpha,
+                backgroundEnabled: backgroundStyle.backgroundEnabled,
+                backgroundColor: backgroundStyle.backgroundColor,
+                backgroundOpacity: backgroundStyle.backgroundOpacity,
+                backgroundRadius: backgroundStyle.backgroundRadius,
+                layoutScale: captionScale,
+              })
+            ) {
+              didUpdateCanvas = true;
+            }
+
             const drawGlyphAt = (cx: number, cy: number, localAlpha: number) => {
               const clamped = Math.max(0, Math.min(1, localAlpha));
               if (clamped <= 0) return;
@@ -2291,6 +3482,58 @@ export function usePreviewEngine({
             ctx.filter = blurStrength > 0 ? `blur(${blurStrength}px)` : 'none';
             drawGlyphAt(centerX, y, 1);
             ctx.restore();
+          }
+        }
+
+        // === 動画タイトル描画（Issue #211・キャプションとは別管理） ===
+        // キャプションの後（＝最前面）に描く。描画実装は utils/videoTitle.ts が単一ソースで、
+        // apple-safari エンジンからも同じ関数を呼ぶため preview と export が必ず一致する。
+        if (!isEndrollFrame && drawVideoTitleFrame(ctx, videoTitleRef.current, time, {
+          useBlurFallback: previewPlatformPolicy.needsCaptionBlurFallback,
+        })) {
+          didUpdateCanvas = true;
+        }
+        const activeWatermark = watermarkOverlayRef?.current ?? watermarkOverlay;
+        // 「全編」指定のときはエンドロール上にもウォーターマークを重ねる。
+        // その場合は下のエンドロール描画（全面塗り）の後に描かないと隠れてしまう。
+        const drawsWatermarkOverEndroll = isEndrollFrame && activeWatermark?.scope === 'full';
+
+        // タイトルを含む既存合成の後へ置き、カード境界・トランジション中も継続表示する。
+        if (!isEndrollFrame && drawWatermarkOverlayFrame(
+          ctx,
+          activeWatermark,
+          watermarkImageRef?.current,
+          time,
+        )) {
+          didUpdateCanvas = true;
+        }
+        // 倍速バッジは最前面（ウォーターマークより上）
+        if (!isEndrollFrame) {
+          const badgeItem = activeIndex >= 0 ? currentItems[activeIndex] : null;
+          if (badgeItem?.type === 'video' && drawSpeedBadgeFrame(ctx, badgeItem)) {
+            didUpdateCanvas = true;
+          }
+        }
+
+        // === エンドロール描画 ===
+        // クリップ由来の合成をすべて覆い隠す形で最後に描く（背景を全面塗りするため、
+        // 直前のフレームや取り残しの映像が残らない）。BGM 処理はこの後も従来どおり走る。
+        if (isEndrollFrame) {
+          const endrollLocalTime = Math.max(
+            0,
+            Math.min(endrollDurationSec, time - clipsDurationSec),
+          );
+          if (drawEndrollFrame(ctx, activeEndroll, endrollImageRef?.current, endrollLocalTime)) {
+            didUpdateCanvas = true;
+          }
+          // 全編指定のウォーターマークはエンドロール背景の上へ重ねる
+          if (drawsWatermarkOverEndroll && drawWatermarkOverlayFrame(
+            ctx,
+            activeWatermark,
+            watermarkImageRef?.current,
+            time,
+          )) {
+            didUpdateCanvas = true;
           }
         }
 
@@ -2395,6 +3638,14 @@ export function usePreviewEngine({
                       fadeOutDuration: track.fadeOutDuration,
                     });
 
+                  // エンドロール区間の BGM フェードアウト（オプション）。
+                  // 既存の末尾フェードとは独立で、より小さい方（＝早く消える方）を採用する。
+                  vol *= resolveBgmEndrollFadeGain({
+                    endroll: endrollOverlayRef?.current,
+                    clipsDuration: clipsDurationSec,
+                    timeSec: time,
+                  });
+
                   // BGM soft sync 中は active video 優先で進めたいので、
                   // audio resume wait による追加ミュートを掛けず独立に追従させる。
                   if (element.seeking || (!isAndroidPreviewBgmTrack && !avoidPausePlay && holdAudioThisFrame)) {
@@ -2450,6 +3701,14 @@ export function usePreviewEngine({
           }
         };
 
+        // BGM は自動調整 ON 時のみ末尾合わせ。1 フレームで Map を共有する。
+        const bgmAutoAdjust = useAudioStore.getState().bgmAutoAdjustToTimeline;
+        const bgmEffectiveMap = resolveBgmClipsEffectivePlayback(
+          currentNarrations.filter((item) => isBgmClipId(item.id)),
+          totalDurationRef.current,
+          { autoAdjust: bgmAutoAdjust },
+        );
+
         const processNarrationClip = (clip: NarrationClip) => {
           const trackId = `narration:${clip.id}`;
           const element = mediaElementsRef.current[trackId] as HTMLAudioElement;
@@ -2459,12 +3718,25 @@ export function usePreviewEngine({
 
           if (!element) return;
 
-          const trimStart = Number.isFinite(clip.trimStart) ? Math.max(0, clip.trimStart) : 0;
-          const trimEnd = Number.isFinite(clip.trimEnd) ? Math.max(trimStart, Math.min(clip.duration, clip.trimEnd)) : clip.duration;
-          const playableDuration = Math.max(0, trimEnd - trimStart);
-          const clipTime = time - clip.startTime;
+          // 設定区間はストアに保持し、動画尺 D で有効区間だけを適用（Issue #206）
+          const effective = resolvePipelineClipEffectivePlayback(
+            clip,
+            currentNarrations,
+            totalDurationRef.current,
+            bgmEffectiveMap,
+            bgmAutoAdjust,
+          );
+          const trimStart = effective.trimStart;
+          const playableDuration = effective.effectivePlayableDuration;
+          const clipTime = time - effective.startTime;
           const sourceTime = trimStart + clipTime;
-          const inRange = clipTime >= 0 && clipTime <= playableDuration;
+          // エンドロール区間ではナレーションを鳴らさない（BGM だけを流し続ける）。
+          // BGM クリップも同じ経路を通るため、ナレーション本体のみを対象にする。
+          const isSilencedByEndroll = isEndrollFrame && !isBgmClipId(clip.id);
+          const inRange = !effective.isDisabled
+            && !isSilencedByEndroll
+            && clipTime >= 0
+            && clipTime <= playableDuration;
 
           const avoidNarPause = hasAudioNode
             && previewPlatformPolicy.muteNativeMediaWhenAudioRouted
@@ -2510,6 +3782,29 @@ export function usePreviewEngine({
             }
 
             let vol = clip.isMuted ? 0 : clampPreviewAudioGain(clip.volume);
+            // クリップ範囲基準のフェード（BGM クリップ用の任意フィールド。未指定なら無効）
+            if (vol > 0 && clip.fadeIn) {
+              const fadeInDur = clip.fadeInDuration || 1;
+              if (clipTime < fadeInDur) {
+                vol *= Math.max(0, clipTime / fadeInDur);
+              }
+            }
+            if (vol > 0 && clip.fadeOut) {
+              const fadeOutDur = clip.fadeOutDuration || 1;
+              const remainingInClip = playableDuration - clipTime;
+              if (remainingInClip < fadeOutDur) {
+                vol *= Math.max(0, remainingInClip / fadeOutDur);
+              }
+            }
+            // エンドロールの BGM フェードは **BGM クリップにだけ**掛ける。
+            // ナレーションはエンドロール区間では鳴らさないので対象外。
+            if (isBgmClipId(clip.id)) {
+              vol *= resolveBgmEndrollFadeGain({
+                endroll: endrollOverlayRef?.current,
+                clipsDuration: clipsDurationSec,
+                timeSec: time,
+              });
+            }
             if (element.seeking || holdAudioThisFrame) {
               vol = 0;
             }
@@ -2526,6 +3821,16 @@ export function usePreviewEngine({
               if (Math.abs(currentGain - effectiveGain) > 0.01) {
                 gainNode.gain.setTargetAtTime(effectiveGain, audioCtxRef.current.currentTime, 0.1);
               }
+            } else if (outputMode !== 'native') {
+              // WebAudio ノードが作れない環境（AudioContext 再生成後の
+              // createMediaElementSource 失敗など）では gain が存在せず、
+              // このままだと音量もフェードも一切反映されない。
+              // element.volume はソースノード経由の出力にも作用するため、
+              // フェード込みの音量を native 側へ直接反映してフォールバックする。
+              // ただしエクスポート中は出力音声を OfflineAudioContext で別途生成しており、
+              // ソースノードの無い native 要素の再生はファイルに入らず「スピーカーから
+              // 音が漏れるだけ」になるため、必ず無音（volume=0）にする。
+              element.volume = _isExporting ? 0 : Math.max(0, Math.min(1, vol));
             }
           } else {
             applyPreviewAudioOutputState(previewPlatformPolicy, element, {
@@ -2600,7 +3905,9 @@ export function usePreviewEngine({
         return false;
       }
     },
-    [captions, captionSettings, ensureAudioNodeForElement, logInfo, platformCapabilities, previewPlatformPolicy],
+    // videoTitle も依存に含める。含めないと renderFrame が再生成されず、
+    // 停止中のプレビューへタイトル変更がリアルタイム反映されない（キャプションと同じ扱い）
+    [captions, captionSettings, videoTitle, watermarkOverlay, ensureAudioNodeForElement, logInfo, platformCapabilities, previewPlatformPolicy],
   );
 
   const handleSeeked = useCallback(() => {
@@ -2619,6 +3926,15 @@ export function usePreviewEngine({
 
   const stopAll = useCallback(() => {
     currentExportSessionIdRef.current = null;
+    frameDrivenExportEnabledRef.current = false;
+    exportRenderedFrameIndexRef.current = null;
+    frameDrivenExportSubmittedCountRef.current = 0;
+    frameDrivenExportLastRenderedCountRef.current = null;
+    frameDrivenExportStallObservedCountRef.current = 0;
+    frameDrivenExportStallLastAdvanceAtMsRef.current = 0;
+    frameDrivenExportForcedWallClockRef.current = false;
+    exportVideoBoundaryStallRef.current = null;
+    exportVideoBoundaryHandledKeyRef.current = null;
     currentPreviewCacheBuildSessionIdRef.current = null;
     logDebug('SYSTEM', 'stopAll呼び出し', { previousLoopId: loopIdRef.current, isPlayingRef: isPlayingRef.current });
 
@@ -2638,6 +3954,9 @@ export function usePreviewEngine({
     pendingSeekRef.current = null;
     exportPlayFailedRef.current = {};
     exportFallbackSeekAtRef.current = {};
+    videoDecodeStallSinceRef.current = {};
+    videoDecodeStallRecoverAtRef.current = {};
+    videoHardResetAtRef.current = {};
     resetBoundaryDiagnosticsState();
 
     if (pendingSeekTimeoutRef.current) {
@@ -2694,6 +4013,25 @@ export function usePreviewEngine({
     activePreviewModeRef.current = 'idle';
     pendingPreviewCacheBuildResolverRef.current?.(false);
 
+    // export セッション後（または export 中断後）は gain を preview destination へ戻す。
+    // 次の startEngine まで export 経路のまま残ると、停止中のスクラブでも音が masterDest にだけ流れる。
+    // configureAudioRouting は後段定義のため、ここは同等ロジックをインラインする。
+    if (exportRanSinceLastPreviewRef.current || previousMode === 'export' || previousMode === 'preview-cache-build') {
+      const audioCtx = audioCtxRef.current;
+      if (audioCtx) {
+        audioRoutingModeRef.current = 'preview';
+        Object.keys(gainNodesRef.current).forEach((id) => {
+          const gain = gainNodesRef.current[id];
+          try {
+            gain.disconnect();
+            gain.connect(audioCtx.destination);
+          } catch {
+            /* ignore */
+          }
+        });
+      }
+    }
+
     if (previousMode === 'preview-cache-build') {
       stopPreviewCacheExport?.({ silent: true, reason: 'user' });
       return;
@@ -2710,6 +4048,7 @@ export function usePreviewEngine({
     activeVideoIdRef,
     audioCtxRef,
     audioResumeWaitFramesRef,
+    audioRoutingModeRef,
     cancelPendingPausedSeekWait,
     cancelPendingSeekPlaybackPrepare,
     detachGlobalSeekEndListeners,
@@ -2924,8 +4263,97 @@ export function usePreviewEngine({
         frameGapMs = now - diagnostics.lastRafNowMs;
       }
       diagnostics.lastRafNowMs = now;
-      const elapsed = (now - startTimeRef.current) / 1000;
+      if (isExportMode) {
+        // rAF が実際にどの間隔で回っているかを記録する。
+        exportFrameProfilerRef.current.noteTick(now);
+      }
+      if (isExportMode && exportBackpressurePausedRef.current) {
+        // requestAnimationFrame 自体は維持して中断・完了要求へ応答できるようにするが、
+        // 待機時間はタイムライン・Canvas・描画実績へ加算しない。
+        reqIdRef.current = requestAnimationFrame(() => loop(isExportMode, myLoopId));
+        return;
+      }
+      const submittedFrameCount = frameDrivenExportSubmittedCountRef.current;
+
+      // フレーム駆動ウォッチドッグ: VideoEncoder への投入が一定時間進まない場合は
+      // フレーム駆動を諦めて壁時計ペーシングへフォールバックする。これにより、
+      // 何らかの理由で投入が停滞しても「書き出し準備中」から進まないハングを防ぐ。
+      if (
+        isExportMode
+        && frameDrivenExportEnabledRef.current
+        && !frameDrivenExportForcedWallClockRef.current
+      ) {
+        const stall = evaluateFrameDrivenExportStall({
+          enabled: true,
+          submittedFrameCount,
+          lastObservedSubmittedFrameCount: frameDrivenExportStallObservedCountRef.current,
+          lastAdvanceAtMs: frameDrivenExportStallLastAdvanceAtMsRef.current,
+          nowMs: now,
+          stallTimeoutMs: FRAME_DRIVEN_EXPORT_STALL_TIMEOUT_MS,
+        });
+        frameDrivenExportStallObservedCountRef.current = submittedFrameCount;
+        frameDrivenExportStallLastAdvanceAtMsRef.current = stall.nextLastAdvanceAtMs;
+        if (stall.stalled) {
+          frameDrivenExportForcedWallClockRef.current = true;
+          // 壁時計をフレーム駆動の到達点から連続させ、既に投入済みのフレーム分を巻き戻さない。
+          const resumedTimelineSec = submittedFrameCount / FPS;
+          startTimeRef.current = now - resumedTimelineSec * 1000;
+          exportTimelineSecRef.current = resumedTimelineSec;
+          exportLastWallNowMsRef.current = now;
+          logWarn('RENDER', 'standard.export.pacing.watchdog', {
+            reason: 'frame-driven submission stalled; falling back to wall-clock',
+            submittedFrameCount,
+            stallTimeoutMs: FRAME_DRIVEN_EXPORT_STALL_TIMEOUT_MS,
+          });
+        }
+      }
+
+      const useFrameDrivenExportTime =
+        isExportMode
+        && frameDrivenExportEnabledRef.current
+        && !frameDrivenExportForcedWallClockRef.current;
       const totalDuration = totalDurationRef.current;
+      const exportVideoBoundaryStall = isExportMode
+        ? exportVideoBoundaryStallRef.current
+        : null;
+      let elapsed: number;
+      if (useFrameDrivenExportTime) {
+        elapsed = resolveFrameDrivenExportTimeSec({
+          wallClockTimeSec: (now - startTimeRef.current) / 1000,
+          submittedFrameCount,
+          fps: FPS,
+          enabled: true,
+        });
+      } else if (isExportMode) {
+        // 壁時計 dilation: 映像は 1x 連続再生し、タイムラインだけ active speed で縮める。
+        // （playbackRate=speed は途中切れ、seek 駆動は静止画化するため不採用）
+        if (exportVideoBoundaryStall) {
+          // video は active 化後にだけ decode する。連続再生可能になるまでは同じ先頭フレームを
+          // 再評価し、待機時間を dilation の wallDelta や exportFrameIndex へ混ぜない。
+          exportTimelineSecRef.current = exportVideoBoundaryStall.anchorTimelineSec;
+          exportLastWallNowMsRef.current = now;
+          elapsed = exportVideoBoundaryStall.anchorTimelineSec;
+        } else {
+          if (exportLastWallNowMsRef.current == null) {
+            exportLastWallNowMsRef.current = now;
+          }
+          const wallDeltaSec = Math.max(0, (now - exportLastWallNowMsRef.current) / 1000);
+          exportLastWallNowMsRef.current = now;
+          const activeForClock = findActiveTimelineItemWithTransitions(
+            mediaItemsRef.current,
+            exportTimelineSecRef.current,
+            totalDuration,
+          );
+          const activeItemForClock = activeForClock
+            ? mediaItemsRef.current[activeForClock.index]
+            : null;
+          const wallDivisor = resolveExportTimelineWallDivisorForItem(activeItemForClock);
+          exportTimelineSecRef.current += wallDeltaToExportTimelineDelta(wallDeltaSec, wallDivisor);
+          elapsed = exportTimelineSecRef.current;
+        }
+      } else {
+        elapsed = (now - startTimeRef.current) / 1000;
+      }
       const clampedElapsed = Math.min(elapsed, totalDuration);
       const reachedPreviewEnd =
         !isExportMode &&
@@ -2943,7 +4371,33 @@ export function usePreviewEngine({
         // stopAll() を呼ぶと外部 recorderRef が null のため stopWebCodecsExport({ reason: 'user' }) が
         // 走り、blob 生成後の callback が誤ってキャンセル扱いで抑止されてしまう。
         if (isExportMode) {
+          // 表示上の現在時刻を総尺へスナップする。フレーム駆動/壁時計とも最終描画時刻は
+          // 最後のフレーム開始時刻（例 4.967s）で止まり、formatTime の floor で「0:04 / 0:05」の
+          // ように 1 秒ズレて見えるため、preview 終端（finalizePreviewAtTimelineEnd）と同様に
+          // 総尺へ合わせる。エクスポート済みファイルの尺には影響しない（表示のみ）。
+          currentTimeRef.current = totalDuration;
+          setCurrentTime(totalDuration);
           safeSetPreviewPlaying(false);
+          // finalize（mux/encode flush）中も video を再生し続けると ended 残留や decoder 圧迫が
+          // 次プレビューを壊す（Issue #209）。complete 前に共有 media を即停止する。
+          // stopAll() は呼ばない（user cancel 扱いで complete を潰すため）。
+          try {
+            silencePreviewBgmOutput(mediaElementsRef, gainNodesRef, audioCtxRef);
+            Object.entries(mediaElementsRef.current).forEach(([id, el]) => {
+              if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
+              if (id === 'bgm') return;
+              try {
+                const mediaEl = el as HTMLMediaElement;
+                mediaEl.pause();
+                resetNativeMediaAudioState(mediaEl);
+              } catch {
+                /* ignore */
+              }
+            });
+            configureAudioRouting(false);
+          } catch {
+            /* ignore */
+          }
           if (activePreviewModeRef.current === 'preview-cache-build') {
             completePreviewCacheExport?.();
           } else {
@@ -2952,6 +4406,15 @@ export function usePreviewEngine({
         } else {
           stopAll();
         }
+        return;
+      }
+      if (
+        useFrameDrivenExportTime
+        && frameDrivenExportLastRenderedCountRef.current === submittedFrameCount
+      ) {
+        // 同じフレームのエンコーダー投入待ち中は、重い 1080p Canvas を再描画しない。
+        // VideoEncoder への投入が進んだ次の rAF で次時刻を描く。
+        reqIdRef.current = requestAnimationFrame(() => loop(isExportMode, myLoopId));
         return;
       }
       const exportDurationAlignment = isExportMode ? resolveExportDuration(totalDuration, FPS) : null;
@@ -2963,7 +4426,7 @@ export function usePreviewEngine({
         : null;
       const globalTimeSec = exportFrameTiming ? (exportFrameTiming.timestampUs / 1e6) : clampedElapsed;
       const renderTimeSec = toDisplayTime(globalTimeSec);
-      const resolvedSegment = findActiveTimelineItem(mediaItemsRef.current, renderTimeSec, totalDuration);
+      const resolvedSegment = findActiveTimelineItemWithTransitions(mediaItemsRef.current, renderTimeSec, totalDuration);
       const resolvedSegmentIndex = resolvedSegment?.index ?? -1;
       const resolvedLocalTimeMs = resolvedSegment ? Math.round(resolvedSegment.localTime * 1000) : null;
       const segmentChanged = resolvedSegmentIndex !== diagnostics.lastSegmentIndex;
@@ -3451,7 +4914,7 @@ export function usePreviewEngine({
             const activeEl =
               mediaElementsRef.current[currentItem.id] as HTMLVideoElement | undefined;
             const trimStart = currentItem.trimStart || 0;
-            const targetTime = trimStart + resolvedSegment.localTime;
+            const targetTime = resolveVideoSourceTime({ trimStart, localTime: resolvedSegment.localTime, playbackSpeed: currentItem.playbackSpeed });
             logInfo('RENDER', 'preview.boundary.sample', {
               phase: 'before-500ms',
               previousId: currentItem.id,
@@ -3481,12 +4944,230 @@ export function usePreviewEngine({
         }
       }
 
+      // 描画時間を実測する（エクスポート時のみ。プレビューには影響させない）。
+      const endDrawMeasure = isExportMode
+        ? exportFrameProfilerRef.current.begin('draw')
+        : null;
       renderFrame(renderTimeSec, true, isExportMode);
+      endDrawMeasure?.();
+      let shouldPublishRenderedExportFrame = true;
+      if (
+        isExportMode
+        && exportDurationAlignment
+        && exportFrameIndex !== null
+        && resolvedSegment
+        && resolvedSegmentIndex >= 0
+      ) {
+        const activeItem = mediaItemsRef.current[resolvedSegmentIndex];
+        const previousItem = resolvedSegmentIndex > 0
+          ? mediaItemsRef.current[resolvedSegmentIndex - 1]
+          : null;
+        const activeVideoElement = activeItem?.type === 'video'
+          ? mediaElementsRef.current[activeItem.id] as HTMLVideoElement | undefined
+          : undefined;
+        const isSupportedVideoHead = activeItem?.type === 'video'
+          && (previousItem === null || previousItem.type === 'video');
+        const boundaryKey = isSupportedVideoHead
+          ? `${previousItem?.id ?? 'export-start'}->${activeItem.id}`
+          : null;
+        const existingStall = exportVideoBoundaryStallRef.current;
+        const isHandledBoundary =
+          boundaryKey !== null
+          && exportVideoBoundaryHandledKeyRef.current === boundaryKey;
+
+        if (activeVideoElement && boundaryKey && !isHandledBoundary) {
+          const hasExportPlayFailure = !!exportPlayFailedRef.current[activeItem.id];
+          const targetTime = resolveVideoSourceTime({
+            trimStart: activeItem.trimStart || 0,
+            localTime: resolvedSegment.localTime,
+            playbackSpeed: activeItem.playbackSpeed,
+          });
+          const syncToleranceSec = Math.min(
+            resolveSpeedAwareVideoSyncThresholdSec(
+              getPreviewVideoSyncThreshold(previewPlatformPolicy, {
+                isExporting: true,
+                hasExportPlayFailure,
+              }),
+              activeItem.playbackSpeed,
+            ),
+            1.5 / FPS,
+          );
+          const stalledForMs = existingStall?.key === boundaryKey
+            ? Math.max(0, now - existingStall.startedAtMs)
+            : 0;
+          const stallDecision = getStandardExportVideoBoundaryStallDecision({
+            isExporting: true,
+            activeItemType: activeItem.type,
+            previousItemType: previousItem?.type ?? null,
+            clipLocalTime: resolvedSegment.localTime,
+            videoReadyState: activeVideoElement.readyState,
+            videoPaused: activeVideoElement.paused,
+            videoSeeking: activeVideoElement.seeking,
+            videoWidth: activeVideoElement.videoWidth,
+            videoHeight: activeVideoElement.videoHeight,
+            videoHasError: !!activeVideoElement.error || hasExportPlayFailure,
+            videoCurrentTime: activeVideoElement.currentTime,
+            targetTime,
+            stalledForMs,
+            syncToleranceSec,
+          });
+
+          if (stallDecision.shouldPauseTimeline) {
+            shouldPublishRenderedExportFrame = false;
+            if (!existingStall || existingStall.key !== boundaryKey) {
+              const boundaryStartSec = Math.max(0, renderTimeSec - resolvedSegment.localTime);
+              let anchorFrameIndex = Math.min(
+                exportDurationAlignment.frameCount - 1,
+                Math.max(0, Math.ceil(boundaryStartSec * FPS - 1e-9)),
+              );
+              // CFR timestamp は 33,333us の整数刻みなので、5.000s 境界に対する index=150 が
+              // 4.999950s になる場合がある。実 timestamp が境界以上になる最初の slot まで進める。
+              while (
+                anchorFrameIndex < exportDurationAlignment.frameCount - 1
+                && getExportFrameTiming(
+                  exportDurationAlignment,
+                  FPS,
+                  anchorFrameIndex,
+                ).timestampUs + 1 < boundaryStartSec * 1e6
+              ) {
+                anchorFrameIndex += 1;
+              }
+              const anchorTimelineSec = anchorFrameIndex / FPS;
+              exportTimelineSecRef.current = anchorTimelineSec;
+              exportLastWallNowMsRef.current = now;
+              const anchorTiming = getExportFrameTiming(
+                exportDurationAlignment,
+                FPS,
+                anchorFrameIndex,
+              );
+              const anchorDisplayTimeSec = anchorTiming.timestampUs / 1e6;
+              const anchorTargetTime = resolveVideoSourceTime({
+                trimStart: activeItem.trimStart || 0,
+                localTime: Math.max(0, anchorDisplayTimeSec - boundaryStartSec),
+                playbackSpeed: activeItem.playbackSpeed,
+              });
+              let anchorSeekApplied = false;
+              // active 化前の metadata 位置が trimStart から外れていた場合だけ、境界で1回合わせる。
+              // タイムラインを固定したままの単発 seek であり、毎フレーム seek 駆動にはしない。
+              if (
+                activeVideoElement.readyState >= 1
+                && !activeVideoElement.seeking
+                && Math.abs(activeVideoElement.currentTime - anchorTargetTime) > syncToleranceSec
+              ) {
+                try {
+                  activeVideoElement.currentTime = anchorTargetTime;
+                  anchorSeekApplied = true;
+                } catch {
+                  /* ignore */
+                }
+              }
+              exportVideoBoundaryStallRef.current = {
+                key: boundaryKey,
+                previousVideoId: previousItem?.id ?? null,
+                videoId: activeItem.id,
+                startedAtMs: now,
+                anchorTimelineSec,
+                anchorFrameIndex,
+                anchorTargetTime,
+                anchorSeekApplied,
+              };
+              currentTimeRef.current = anchorDisplayTimeSec;
+              setCurrentTime(anchorDisplayTimeSec);
+              logInfo('RENDER', 'standard.export.timeline.videoBoundaryPaused', {
+                previousVideoId: previousItem?.id ?? null,
+                boundaryKind: previousItem ? 'video-to-video' : 'export-start',
+                videoId: activeItem.id,
+                anchorFrameIndex,
+                globalTimeMs: Math.round(anchorDisplayTimeSec * 1000),
+                readyState: activeVideoElement.readyState,
+                seeking: activeVideoElement.seeking,
+                videoCurrentTime: activeVideoElement.currentTime,
+                targetTime: anchorTargetTime,
+              });
+            } else if (
+              !existingStall.anchorSeekApplied
+              && activeVideoElement.readyState >= STANDARD_EXPORT_VIDEO_HEAD_MIN_READY_STATE
+              && !activeVideoElement.seeking
+            ) {
+              // 初回 render が別 target への seek を開始済みだった場合は、その完了後に
+              // anchor target へ1回だけ合わせる。state flag で seek 連打を防ぐ。
+              try {
+                if (
+                  Math.abs(activeVideoElement.currentTime - existingStall.anchorTargetTime)
+                  > syncToleranceSec
+                ) {
+                  activeVideoElement.currentTime = existingStall.anchorTargetTime;
+                }
+                existingStall.anchorSeekApplied = true;
+              } catch {
+                /* ignore */
+              }
+            }
+          } else if (existingStall?.key === boundaryKey) {
+            const pausedDurationMs = Math.max(0, now - existingStall.startedAtMs);
+            exportVideoBoundaryStallRef.current = null;
+            // 最初の描画可能フレームを得た後（または timeout 後）は、同じ境界窓で
+            // 再停止しない。以降は既存の native 連続再生 + wall dilation に戻す。
+            exportVideoBoundaryHandledKeyRef.current = boundaryKey;
+            exportLastWallNowMsRef.current = now;
+            if (stallDecision.timedOut) {
+              logWarn('RENDER', 'standard.export.timeline.videoBoundaryTimeout', {
+                previousVideoId: previousItem?.id ?? null,
+                boundaryKind: previousItem ? 'video-to-video' : 'export-start',
+                videoId: activeItem.id,
+                anchorFrameIndex: existingStall.anchorFrameIndex,
+                pausedDurationMs: Math.round(pausedDurationMs),
+                readyState: activeVideoElement.readyState,
+                seeking: activeVideoElement.seeking,
+                videoCurrentTime: activeVideoElement.currentTime,
+                targetTime,
+              });
+            } else {
+              logInfo('RENDER', 'standard.export.timeline.videoBoundaryResumed', {
+                previousVideoId: previousItem?.id ?? null,
+                boundaryKind: previousItem ? 'video-to-video' : 'export-start',
+                videoId: activeItem.id,
+                anchorFrameIndex: existingStall.anchorFrameIndex,
+                pausedDurationMs: Math.round(pausedDurationMs),
+                readyState: activeVideoElement.readyState,
+                seeking: activeVideoElement.seeking,
+              });
+            }
+          }
+        } else if (existingStall) {
+          // DOM remount / 素材エラーなどで対象要素が消えた場合は、watchdog を待たず従来挙動へ戻す。
+          exportVideoBoundaryStallRef.current = null;
+          exportLastWallNowMsRef.current = now;
+          logWarn('RENDER', 'standard.export.timeline.videoBoundaryCancelled', {
+            previousVideoId: existingStall.previousVideoId,
+            videoId: existingStall.videoId,
+            anchorFrameIndex: existingStall.anchorFrameIndex,
+            reason: activeVideoElement ? 'boundary-bypassed' : 'video-element-missing',
+          });
+        }
+      }
+      // 【Issue #215】実際に描画できたフレーム番号を export へ公開する。
+      // export のフレーム投入はこの実績に同期させ、rAF が 30fps を割り込んだときに
+      // 未描画時刻のフレームまで複製投入して映像だけ早く終わるのを防ぐ。
+      if (isExportMode && exportFrameIndex !== null && shouldPublishRenderedExportFrame) {
+        exportRenderedFrameIndexRef.current = exportFrameIndex;
+        // 【#215 再発調査】描いたフレーム番号を記録する（重複・飛びをここで検出する）。
+        exportRenderedFrameTrackerRef.current.note(exportFrameIndex);
+      }
+      if (useFrameDrivenExportTime) {
+        frameDrivenExportLastRenderedCountRef.current = submittedFrameCount;
+      }
       reqIdRef.current = requestAnimationFrame(() => loop(isExportMode, myLoopId));
     },
     [
+      audioCtxRef,
+      completePreviewCacheExport,
+      completeWebCodecsExport,
+      configureAudioRouting,
       currentTimeRef,
       endFinalizedRef,
+      finalizePreviewAtTimelineEnd,
+      gainNodesRef,
       isPlayingRef,
       logDebug,
       logWarn,
@@ -3494,18 +5175,15 @@ export function usePreviewEngine({
       mediaElementsRef,
       mediaItemsRef,
       pause,
+      previewCachePlaybackActiveRef,
+      previewCacheVideoRef,
       renderFrame,
       reqIdRef,
       setCurrentTime,
       startTimeRef,
       stopAll,
       toDisplayTime,
-      completeWebCodecsExport,
-      completePreviewCacheExport,
-      finalizePreviewAtTimelineEnd,
       totalDurationRef,
-      previewCachePlaybackActiveRef,
-      previewCacheVideoRef,
     ],
   );
 
@@ -3581,12 +5259,90 @@ export function usePreviewEngine({
       }
       resetBoundaryDiagnosticsState();
 
+      // エクスポート後: MediaResourceLoader remount で共有 <video> を作り直してから再生へ進む。
+      // 同一 DOM 上の hard src reset は previewlog2 で ready 直後に再 wedge したため本命にしない。
+      // フラグは「remount 後の描画可能フレームが連続したとき」だけ落とす（ここでは落とさない）。
+      if (!isExportMode && exportRanSinceLastPreviewRef.current) {
+        postExportDrawableStreakRef.current = 0;
+        const resetGeneration = loopIdRef.current;
+        const shouldContinueReset = () => loopIdRef.current === resetGeneration;
+        if (postExportNeedsRemountRef.current && remountSharedPreviewMedia) {
+          const remountResult = await remountSharedPreviewMedia();
+          if (!shouldContinueReset()) {
+            return;
+          }
+          if (remountResult === 'ready' || remountResult === 'timeout') {
+            postExportNeedsRemountRef.current = false;
+          }
+          logInfo('RENDER', 'preview.postExport.mediaRemount', {
+            result: remountResult,
+            phase: 'startEngine-preview',
+            flagKept: true,
+            reason: 'remount shared MediaResourceLoader after export (decoder wedge on same element)',
+          });
+        } else if (postExportNeedsRemountRef.current) {
+          // remount 未配線時のフォールバック（同一要素 hard reset）
+          const resetJobs: Promise<'ready' | 'timeout' | 'cancelled'>[] = [];
+          for (const item of mediaItemsRef.current) {
+            if (item.type !== 'video') continue;
+            const el = mediaElementsRef.current[item.id] as HTMLVideoElement | undefined;
+            if (!el) continue;
+            const target = Number.isFinite(item.trimStart) ? Math.max(0, item.trimStart) : 0;
+            resetJobs.push(resetSharedPreviewVideoElement(el, target, shouldContinueReset, POST_EXPORT_VIDEO_RESET_TIMEOUT_MS, 'hard'));
+          }
+          const results = await Promise.all(resetJobs);
+          if (!shouldContinueReset()) {
+            return;
+          }
+          postExportNeedsRemountRef.current = false;
+          logInfo('RENDER', 'preview.postExport.videoDecoderReset', {
+            resetCount: results.length,
+            readyCount: results.filter((r) => r === 'ready').length,
+            timeoutCount: results.filter((r) => r === 'timeout').length,
+            mode: 'hard-fallback',
+            phase: 'startEngine-preview',
+            reason: 'remount unavailable; awaited hard decoder reset (flag kept until drawable streak)',
+          });
+        }
+      }
+
       const myLoopId = loopIdRef.current;
       logDebug('RENDER', 'ループID取得', { myLoopId });
       const exportSessionId = isExportMode ? createPreviewExportSessionId() : null;
 
       if (isExportMode) {
+        frameDrivenExportEnabledRef.current = shouldUseFrameDrivenExportPacing({
+          isExportMode,
+          fromTimeSec: fromTime,
+          mediaItemTypes: mediaItemsRef.current.map((item) => item.type),
+        });
+        exportRenderedFrameIndexRef.current = null;
+        frameDrivenExportSubmittedCountRef.current = 0;
+        frameDrivenExportLastRenderedCountRef.current = null;
+        frameDrivenExportStallObservedCountRef.current = 0;
+        frameDrivenExportStallLastAdvanceAtMsRef.current = 0;
+        frameDrivenExportForcedWallClockRef.current = false;
+        exportBackpressurePausedRef.current = false;
+        exportBackpressurePausedAtMsRef.current = null;
+        exportVideoBoundaryStallRef.current = null;
+        exportVideoBoundaryHandledKeyRef.current = null;
+        exportTimelineSecRef.current = fromTime;
+        exportLastWallNowMsRef.current = null;
+        logInfo('RENDER', 'standard.export.pacing.selected', {
+          mode: frameDrivenExportEnabledRef.current ? 'video-frame-driven' : 'wall-clock-dilated',
+          fromTime,
+          mediaItemCount: mediaItemsRef.current.length,
+          hasVideo: mediaItemsRef.current.some((item) => item.type === 'video'),
+          hasSpeedAbove1: mediaItemsRef.current.some(
+            (item) => item.type === 'video' && resolveExportTimelineWallDivisorForItem(item) > 1,
+          ),
+        });
         activePreviewModeRef.current = 'export';
+        // エクスポートは共有 <video> 要素を消費して decoder を wedge させ得る。
+        // 次の通常プレビューで描画可能になるまで post-export guard を維持する（Issue #209）。
+        exportRanSinceLastPreviewRef.current = true;
+        postExportNeedsRemountRef.current = true;
+        postExportDrawableStreakRef.current = 0;
         safeSetPreviewPlaying(false);
         currentExportSessionIdRef.current = exportSessionId;
         setProcessing(true);
@@ -3900,8 +5656,22 @@ export function usePreviewEngine({
           if (firstVideo) {
             const targetTime = firstItem.trimStart || 0;
             const initialWarmupTarget = Math.max(0, targetTime - 0.2);
+            // エクスポート等で active video を終端まで再生した直後は、要素が ended
+            // （readyState 4・currentTime≒尺末）で残る。この状態から先頭へ currentTime を
+            // 巻き戻しても、Chrome では ended 由来の readyState 4 を一瞬保持したまま逆方向シークが
+            // 走り、preflight が「準備済み(readyState≥2)」と早期判定→ループ開始後にシークが未完了の
+            // まま currentTime を毎フレーム再代入し続け、シークが settle せず readyState が 1 へ落ちて
+            // 約500msごとの黒フレーム点滅になる（Issue #209）。
+            // ended（または target から大きく先行した位置）で残っている場合は load() で
+            // デコーダを一度クリーンにリセットしてから warmup シークを待つ。
+            const shouldResetStrandedVideo = shouldResetStrandedPreviewVideo({
+              readyState: firstVideo.readyState,
+              ended: firstVideo.ended,
+              currentTime: firstVideo.currentTime,
+              warmupTargetTime: initialWarmupTarget,
+            });
             try {
-              if (firstVideo.readyState === 0) {
+              if (shouldResetStrandedVideo) {
                 firstVideo.load();
               }
               if (Math.abs(firstVideo.currentTime - initialWarmupTarget) > 0.01) {
@@ -3966,7 +5736,7 @@ export function usePreviewEngine({
               const videoEl = mediaElementsRef.current[item.id] as HTMLVideoElement;
               if (videoEl) {
                 const localTime = fromTime - t;
-                const targetTime = (item.trimStart || 0) + localTime;
+                const targetTime = resolveVideoSourceTime({ trimStart: item.trimStart || 0, localTime, playbackSpeed: item.playbackSpeed });
                 videoEl.currentTime = targetTime;
                 activeVideoIdRef.current = item.id;
                 activeVideoElForBundledStart = videoEl;
@@ -3975,7 +5745,7 @@ export function usePreviewEngine({
             }
             break;
           }
-          t += item.duration;
+          t += getTimelineAdvanceForItem(mediaItemsRef.current, index);
         }
 
         const nextVideoItem = findNextVideoItem(mediaItemsRef.current, activeItemIndex);
@@ -4096,7 +5866,12 @@ export function usePreviewEngine({
         primePreviewAudioOnlyTracksAtTime(fromTime);
       }
 
-      startTimeRef.current = getStandardPreviewNow() - fromTime * 1000;
+      const engineStartNowMs = getStandardPreviewNow();
+      startTimeRef.current = engineStartNowMs - fromTime * 1000;
+      if (isExportMode) {
+        exportTimelineSecRef.current = fromTime;
+        exportLastWallNowMsRef.current = engineStartNowMs;
+      }
       logInfo('RENDER', 'preview.start', {
         globalTimeMs: Math.round(fromTime * 1000),
         totalDurationMs: Math.round(totalDurationRef.current * 1000),
@@ -4120,11 +5895,58 @@ export function usePreviewEngine({
             setExportExt(ext as 'mp4' | 'webm');
             setProcessing(false);
             setLoading(false);
-    safeSetPreviewPlaying(false);
+            safeSetPreviewPlaying(false);
             setExportPreparationStep(null);
             currentExportSessionIdRef.current = null;
             pause();
             stopAll();
+            // export 完了直後に preview 音声経路へ戻し、共有 MediaResourceLoader を remount する。
+            // 同一 <video> の hard reset は ready 後に再 wedge するため本命にしない（Issue #209 / previewlog2）。
+            configureAudioRouting(false);
+            exportRanSinceLastPreviewRef.current = true;
+            postExportNeedsRemountRef.current = true;
+            postExportDrawableStreakRef.current = 0;
+            const recoverGeneration = loopIdRef.current;
+            void (async () => {
+              const shouldContinue = () => loopIdRef.current === recoverGeneration;
+              if (remountSharedPreviewMedia) {
+                const remountResult = await remountSharedPreviewMedia();
+                if (!shouldContinue()) return;
+                if (remountResult === 'ready' || remountResult === 'timeout') {
+                  postExportNeedsRemountRef.current = false;
+                }
+                logInfo('RENDER', 'preview.postExport.mediaRemount', {
+                  result: remountResult,
+                  phase: 'export-complete-callback',
+                  flagKept: true,
+                  reason: 'eager remount after export success; guard until drawable streak',
+                });
+              } else {
+                const jobs: Promise<unknown>[] = [];
+                for (const item of mediaItemsRef.current) {
+                  if (item.type !== 'video') continue;
+                  const el = mediaElementsRef.current[item.id] as HTMLVideoElement | undefined;
+                  if (!el) continue;
+                  const target = Number.isFinite(item.trimStart) ? Math.max(0, item.trimStart) : 0;
+                  jobs.push(resetSharedPreviewVideoElement(el, target, shouldContinue, POST_EXPORT_VIDEO_RESET_TIMEOUT_MS, 'hard'));
+                }
+                await Promise.all(jobs);
+                if (!shouldContinue()) return;
+                postExportNeedsRemountRef.current = false;
+                logInfo('RENDER', 'preview.postExport.videoDecoderReset', {
+                  mode: 'hard-fallback',
+                  phase: 'export-complete-callback',
+                  flagKept: true,
+                  reason: 'remount unavailable; eager hard reset',
+                });
+              }
+              try {
+                const t = Math.max(0, Math.min(currentTimeRef.current, totalDurationRef.current));
+                renderFrame(t, false, false);
+              } catch {
+                /* ignore */
+              }
+            })();
           },
           (message) => {
             if (currentExportSessionIdRef.current !== exportSessionId) {
@@ -4132,11 +5954,50 @@ export function usePreviewEngine({
             }
             setProcessing(false);
             setLoading(false);
-    safeSetPreviewPlaying(false);
+            safeSetPreviewPlaying(false);
             setExportPreparationStep(null);
             currentExportSessionIdRef.current = null;
             pause();
             stopAll();
+            configureAudioRouting(false);
+            exportRanSinceLastPreviewRef.current = true;
+            postExportNeedsRemountRef.current = true;
+            postExportDrawableStreakRef.current = 0;
+            const recoverGeneration = loopIdRef.current;
+            void (async () => {
+              const shouldContinue = () => loopIdRef.current === recoverGeneration;
+              if (remountSharedPreviewMedia) {
+                const remountResult = await remountSharedPreviewMedia();
+                if (!shouldContinue()) return;
+                if (remountResult === 'ready' || remountResult === 'timeout') {
+                  postExportNeedsRemountRef.current = false;
+                }
+                logInfo('RENDER', 'preview.postExport.mediaRemount', {
+                  result: remountResult,
+                  phase: 'export-error-callback',
+                  flagKept: true,
+                  reason: 'eager remount after export failure',
+                });
+              } else {
+                const jobs: Promise<unknown>[] = [];
+                for (const item of mediaItemsRef.current) {
+                  if (item.type !== 'video') continue;
+                  const el = mediaElementsRef.current[item.id] as HTMLVideoElement | undefined;
+                  if (!el) continue;
+                  const target = Number.isFinite(item.trimStart) ? Math.max(0, item.trimStart) : 0;
+                  jobs.push(resetSharedPreviewVideoElement(el, target, shouldContinue, POST_EXPORT_VIDEO_RESET_TIMEOUT_MS, 'hard'));
+                }
+                await Promise.all(jobs);
+                if (!shouldContinue()) return;
+                postExportNeedsRemountRef.current = false;
+              }
+              try {
+                const t = Math.max(0, Math.min(currentTimeRef.current, totalDurationRef.current));
+                renderFrame(t, false, false);
+              } catch {
+                /* ignore */
+              }
+            })();
             setError(message);
           },
           {
@@ -4144,10 +6005,98 @@ export function usePreviewEngine({
             bgm: bgmRef.current,
             narrations: narrationsRef.current,
             totalDuration: totalDurationRef.current,
+            // エンドロール境界。BGM フェードと**ナレーションの打ち切り**の両方に使う。
+            // **プレビューと同じ値を渡すこと**。ここが漏れると「プレビューでは
+            // 消える/切れるのに書き出しでは鳴り続ける」という食い違いになる。
+            clipsDuration: clipsDurationRef?.current ?? totalDurationRef.current,
+            endrollBgmFadeOut: getEndrollDuration(endrollOverlayRef?.current) > 0
+              && endrollOverlayRef?.current?.bgmFadeOut === true,
             getPlaybackTimeSec: () => currentTimeRef.current,
+            // 【Issue #215】実描画済みフレーム番号を返し、映像フレームの投入を描画実績へ同期させる。
+            getRenderedVideoFrameIndex: () => exportRenderedFrameIndexRef.current,
+            // 【#215 再発調査】完了時の原因切り分け用。実際に描けた枚数と飛んだ枚数を返す。
+            getRenderedFrameStats: () => {
+              const tracker = exportRenderedFrameTrackerRef.current;
+              return {
+                distinctRenderedFrames: tracker.getDistinctCount(),
+                renderCallCount: tracker.getRenderCallCount(),
+                lastRenderedFrameIndex: tracker.getLastIndex(),
+                renderSkipCount: tracker.getSkipCount(),
+                skippedFrames: tracker.getSkippedFrames(),
+              };
+            },
+            // 1 フレームの内訳（描画 / エンコード / その他）を実測して返す。
+            // 「プレビューは滑らかなのに書き出しだけ遅い」原因の切り分けに使う。
+            getFrameProfile: () =>
+              exportFrameProfilerRef.current.summarize(getStandardPreviewNow()),
+            // VideoEncoder への投入時間を計測する（export 側から呼ぶ）。
+            beginEncodeMeasure: () => exportFrameProfilerRef.current.begin('encode'),
+            // プロジェクトポスター → MP4 cover art / 先頭キーフレーム（動画サムネイルの標準手法）
+            coverArtJpegDataUrl: useMediaStore.getState().projectPosterDataUrl,
+            onVideoFrameSubmitted: (submittedFrameCount) => {
+              if (
+                currentExportSessionIdRef.current === exportSessionId
+                && frameDrivenExportEnabledRef.current
+              ) {
+                frameDrivenExportSubmittedCountRef.current = submittedFrameCount;
+              }
+            },
+            onVideoEncoderBackpressureChange: (paused) => {
+              if (currentExportSessionIdRef.current !== exportSessionId) return;
+              const nowMs = getStandardPreviewNow();
+
+              if (paused) {
+                if (exportBackpressurePausedRef.current) return;
+                exportBackpressurePausedRef.current = true;
+                exportBackpressurePausedAtMsRef.current = nowMs;
+                Object.values(mediaElementsRef.current).forEach((element) => {
+                  if (element?.tagName !== 'VIDEO') return;
+                  try {
+                    (element as HTMLVideoElement).pause();
+                  } catch {
+                    /* ignore */
+                  }
+                });
+                logInfo('RENDER', 'standard.export.timeline.backpressurePaused', {
+                  globalTimeMs: Math.round(currentTimeRef.current * 1000),
+                });
+                return;
+              }
+
+              if (!exportBackpressurePausedRef.current) return;
+              const pausedAtMs = exportBackpressurePausedAtMsRef.current ?? nowMs;
+              const pausedDurationMs = Math.max(0, nowMs - pausedAtMs);
+              // 壁時計の原点を待機時間ぶん先へずらすことで、再開後の elapsed を連続させる。
+              startTimeRef.current += pausedDurationMs;
+              // dilation 用の前回壁時刻も待機区間を捨て、再開直後の timeline ジャンプを防ぐ。
+              exportLastWallNowMsRef.current = nowMs;
+              exportBackpressurePausedAtMsRef.current = null;
+              exportBackpressurePausedRef.current = false;
+              logInfo('RENDER', 'standard.export.timeline.backpressureResumed', {
+                globalTimeMs: Math.round(currentTimeRef.current * 1000),
+                pausedDurationMs: Math.round(pausedDurationMs),
+              });
+            },
             onPreparationStepChange: setExportPreparationStep,
             onAudioPreRenderComplete: () => {
-              startTimeRef.current = getStandardPreviewNow() - fromTime * 1000;
+              // 【Issue #215】実描画実績は loop 開始時点から数え直す。
+              exportRenderedFrameIndexRef.current = null;
+              exportRenderedFrameTrackerRef.current.reset();
+              const loopStartNowMs = getStandardPreviewNow();
+              exportFrameProfilerRef.current.reset(loopStartNowMs);
+              frameDrivenExportSubmittedCountRef.current = 0;
+              frameDrivenExportLastRenderedCountRef.current = null;
+              // ウォッチドッグの停滞計測は実際の映像ループ開始時刻から始める。
+              frameDrivenExportStallObservedCountRef.current = 0;
+              frameDrivenExportStallLastAdvanceAtMsRef.current = loopStartNowMs;
+              frameDrivenExportForcedWallClockRef.current = false;
+              exportBackpressurePausedRef.current = false;
+              exportBackpressurePausedAtMsRef.current = null;
+              exportVideoBoundaryStallRef.current = null;
+              exportVideoBoundaryHandledKeyRef.current = null;
+              startTimeRef.current = loopStartNowMs - fromTime * 1000;
+              exportTimelineSecRef.current = fromTime;
+              exportLastWallNowMsRef.current = loopStartNowMs;
               loop(isExportMode, myLoopId);
             },
           },
@@ -4187,6 +6136,7 @@ export function usePreviewEngine({
       previewPlatformPolicy,
       previewPlaybackAttemptRef,
       primePreviewAudioOnlyTracksAtTime,
+      remountSharedPreviewMedia,
       renderFrame,
       resetInactiveVideos,
       setCurrentTime,

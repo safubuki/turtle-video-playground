@@ -1,12 +1,23 @@
 ﻿/**
  * @file TurtleVideo.tsx
  * @author Turtle Village
+ * @copyright Copyright (C) 2026 safubuki (Turtle Village)
+ * @license GPL-3.0-or-later
  * @description 動画編集アプリケーションのメインコンポーネント。タイムライン管理、再生制御、レンダリングループ、および各種セクションの統合を行う。
  */
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 
 import type { AppFlavor } from '../app/resolveAppFlavor';
-import type { MediaItem, AudioTrack, NarrationClip, NarrationScriptLength } from '../types';
+import { getAppFlavorUiCapabilities } from '../app/appFlavorUi';
+import type {
+  MediaItem,
+  AudioTrack,
+  NarrationClip,
+  NarrationScriptLength,
+  WatermarkOverlay,
+  EndrollOverlay,
+  ExportOutputOptions,
+} from '../types';
 import type { ExportRuntime } from './turtle-video/exportRuntime';
 import type { SectionHelpKey } from '../constants/sectionHelp';
 import type { PreviewRuntime } from './turtle-video/previewRuntime';
@@ -20,19 +31,56 @@ import {
   TTS_SAMPLE_RATE,
 } from '../constants';
 import { useCanvasStore } from '../stores/canvasStore';
+import type { AspectRatio } from '../stores/canvasStore';
 
-import type { ExportPreparationStep } from '../hooks/useExport';
+import type { ExportPreparationStep } from '../hooks/export-strategies/types';
 import { usePreventUnload } from '../hooks/usePreventUnload';
+import { useTimelineWaveform } from '../hooks/useTimelineWaveform';
+import { findAdjacentSilenceBoundary } from '../utils/timelineWaveform';
 import { useProjectStore } from '../stores/projectStore';
 
 // Utils
-import { captureCanvasAsImage, waitForPreviewFrameSettled } from '../utils/canvas';
+import {
+  captureCanvasAsImage,
+  createCaptionFreeSnapshot,
+  waitForPreviewFrameSettled,
+  waitForVideoFrameAtTime,
+} from '../utils/canvas';
+import { resolveCaptureFrameTarget } from '../utils/previewCaptureFrame';
 import { preserveOriginalFileName, resolveAiNarrationFileName } from '../utils/fileNames';
-import { saveObjectUrlWithClientFileStrategy } from '../utils/fileSave';
+import { saveBlobWithClientFileStrategy, saveObjectUrlWithClientFileStrategy } from '../utils/fileSave';
+import {
+  buildCaptionLayerVideoFileName,
+  buildCaptionSubtitleFileName,
+  DEFAULT_EXPORT_OUTPUT_OPTIONS,
+  normalizeExportOutputOptions,
+  resolveCaptionLayerFormatDescriptor,
+} from '../utils/captionLayerExport';
+import {
+  buildSubtitleFileContent,
+  subtitleMimeType,
+} from '../utils/captionSubtitle';
 import { openFilesWithPicker, shouldUseMediaOpenFilePicker } from '../utils/platform';
+import { computeTransitionTimelineRanges } from '../utils/transitionTimeline';
+import { getEndrollDuration } from '../utils/endrollOverlay';
+import {
+  buildNarrationCaptionPlan,
+  mapNarrationSilencesToTimeline,
+  snapNarrationCaptionPlanToSilences,
+} from '../utils/narrationCaptionPlan';
+import { analyzeNarrationWaveform } from '../hooks/useNarrationWaveform';
+import { resolveEffectiveAudioClipPlayback } from '../stores/audioStore';
+import {
+  computeVideoTrimFromPreviewPosition,
+  buildAutoProjectPosterContentKey,
+  resolveAutoProjectPosterCaptureTime,
+  isCanvasEffectivelyBlank,
+  createPosterDataUrlFromCanvas,
+} from '../utils/media';
+import { computeTimelineDurationFromSource } from '../utils/playbackSpeed';
 
 // Zustand Stores
-import { useMediaStore, useAudioStore, useUIStore, useCaptionStore, useLogStore, createNarrationClip } from '../stores';
+import { useMediaStore, useAudioStore, useUIStore, useCaptionStore, useOverlayStore, useLogStore, createNarrationClip } from '../stores';
 import { useOfflineModeStore } from '../stores/offlineModeStore';
 
 // コンポーネント
@@ -44,17 +92,30 @@ import ClipsSection from './sections/ClipsSection';
 import BgmSection from './sections/BgmSection';
 import NarrationSection from './sections/NarrationSection';
 import CaptionSection from './sections/CaptionSection';
+import OverlaySection from './sections/OverlaySection';
 import PreviewSection from './sections/PreviewSection';
 import AiModal from './modals/AiModal';
 import SettingsModal, { getStoredApiKey } from './modals/SettingsModal';
 import SaveLoadModal from './modals/SaveLoadModal';
 import SectionHelpModal from './modals/SectionHelpModal';
-import {
-  createAndroidPreviewCacheKey,
-  shouldUseAndroidPreviewCache,
-  type PreviewCacheEntry,
-  type PreviewCacheStatus,
-} from '../flavors/standard/preview/androidPreviewCache';
+import type {
+  PreviewCacheEntry,
+  PreviewCacheStatus,
+} from './turtle-video/previewCacheContract';
+
+// --- 自動プロジェクトポスターのキャプチャ待ち設定 ---
+// 動画のシークは非同期で、rAF 1 回（約16ms）では完了しない。完了前に撮ると
+// preview engine の描画条件（readyState >= 2 && !seeking）を満たさず黒を掴む。
+/** 内容変更を検知してからキャプチャ開始までの猶予（要素の差し替え・再読込を待つ） */
+const AUTO_POSTER_CAPTURE_INITIAL_DELAY_MS = 150;
+/** アクティブ要素が描画可能になるまでの最大待ち時間 */
+const AUTO_POSTER_MEDIA_SETTLE_TIMEOUT_MS = 2500;
+/** 描画可能判定のポーリング間隔 */
+const AUTO_POSTER_MEDIA_SETTLE_POLL_MS = 50;
+/** 黒フレームを掴んだときの撮り直し回数 */
+const AUTO_POSTER_CAPTURE_MAX_ATTEMPTS = 3;
+/** 撮り直し前の待ち時間 */
+const AUTO_POSTER_CAPTURE_RETRY_DELAY_MS = 120;
 
 // API キー取得関数（localStorage優先、フォールバックで環境変数）
 const getApiKey = (): string => {
@@ -77,30 +138,56 @@ interface TurtleVideoProps {
 const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, exportRuntime, saveRuntime }) => {
   // 離脱防止フックを使用
   usePreventUnload();
+  const uiCapabilities = useMemo(() => getAppFlavorUiCapabilities(appFlavor), [appFlavor]);
 
   // === Zustand Stores ===
   // Canvas Store (動的キャンバスサイズ)
   const canvasWidth = useCanvasStore((s) => s.width);
   const canvasHeight = useCanvasStore((s) => s.height);
+  const aspectRatio = useCanvasStore((s) => s.aspectRatio);
+  const setAspectRatio = useCanvasStore((s) => s.setAspectRatio);
   const resetCanvasSize = useCanvasStore((s) => s.resetCanvasSize);
   const applyCanvasFromSource = useCanvasStore((s) => s.applyFromSource);
 
   // Media Store
   const mediaItems = useMediaStore((s) => s.mediaItems);
-  const totalDuration = useMediaStore((s) => s.totalDuration);
+  /**
+   * クリップだけの長さ（エンドロールを含まない）。
+   * クリップの配置・active 判定・キャプション・ナレーションはこちらを基準にする。
+   * 出力全体の長さは後段で算出する `totalDuration`（= clipsDuration + エンドロール尺）。
+   */
+  const clipsDuration = useMediaStore((s) => s.totalDuration);
   const isClipsLocked = useMediaStore((s) => s.isClipsLocked);
   const addMediaItems = useMediaStore((s) => s.addMediaItems);
   const removeMediaItem = useMediaStore((s) => s.removeMediaItem);
   const moveMediaItem = useMediaStore((s) => s.moveMediaItem);
   const setVideoDuration = useMediaStore((s) => s.setVideoDuration);
   const updateVideoTrim = useMediaStore((s) => s.updateVideoTrim);
+  const setProjectPosterManual = useMediaStore((s) => s.setProjectPosterManual);
+  const resetProjectPosterToAuto = useMediaStore((s) => s.resetProjectPosterToAuto);
+  const projectPosterMode = useMediaStore((s) => s.projectPosterMode);
+  const projectPosterTimelineTime = useMediaStore((s) => s.projectPosterTimelineTime);
+  const projectPosterDataUrl = useMediaStore((s) => s.projectPosterDataUrl);
+  const projectPosterAspectRatio = useMediaStore((s) => s.projectPosterAspectRatio);
+  const setProjectPosterDataUrl = useMediaStore((s) => s.setProjectPosterDataUrl);
+  const reconcileProjectPosterAspectRatio = useMediaStore(
+    (s) => s.reconcileProjectPosterAspectRatio,
+  );
   const updateImageDuration = useMediaStore((s) => s.updateImageDuration);
   const updateScale = useMediaStore((s) => s.updateScale);
   const updatePosition = useMediaStore((s) => s.updatePosition);
+  const rotateClip = useMediaStore((s) => s.rotateClip);
+  const updateBlur = useMediaStore((s) => s.updateBlur);
   const resetTransform = useMediaStore((s) => s.resetTransform);
   const toggleTransformPanel = useMediaStore((s) => s.toggleTransformPanel);
   const updateVolume = useMediaStore((s) => s.updateVolume);
   const toggleMute = useMediaStore((s) => s.toggleMute);
+  const updateVideoPlaybackSpeed = useMediaStore((s) => s.updateVideoPlaybackSpeed);
+  const updateVideoShowSpeedBadge = useMediaStore((s) => s.updateVideoShowSpeedBadge);
+  const updateVideoSpeedBadgeLabelStyle = useMediaStore((s) => s.updateVideoSpeedBadgeLabelStyle);
+  const updateVideoSpeedBadgePosition = useMediaStore((s) => s.updateVideoSpeedBadgePosition);
+  const applyVideoSpeedBadgePreset = useMediaStore((s) => s.applyVideoSpeedBadgePreset);
+  const setAllVideosMuted = useMediaStore((s) => s.setAllVideosMuted);
   const toggleFadeIn = useMediaStore((s) => s.toggleFadeIn);
   const toggleFadeOut = useMediaStore((s) => s.toggleFadeOut);
   const updateFadeInDuration = useMediaStore((s) => s.updateFadeInDuration);
@@ -124,6 +211,11 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
   const toggleBgmLock = useAudioStore((s) => s.toggleBgmLock);
   const removeBgm = useAudioStore((s) => s.removeBgm);
 
+  // 複数 BGM クリップ（standard フレーバー限定機能）
+  const bgmClips = useAudioStore((s) => s.bgmClips);
+  const addBgmClip = useAudioStore((s) => s.addBgmClip);
+  const migrateLegacyBgmToClips = useAudioStore((s) => s.migrateLegacyBgmToClips);
+
   const narrations = useAudioStore((s) => s.narrations);
   const isNarrationLocked = useAudioStore((s) => s.isNarrationLocked);
   const addNarration = useAudioStore((s) => s.addNarration);
@@ -131,6 +223,7 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
   const updateNarrationVolume = useAudioStore((s) => s.updateNarrationVolume);
   const toggleNarrationMute = useAudioStore((s) => s.toggleNarrationMute);
   const updateNarrationTrim = useAudioStore((s) => s.updateNarrationTrim);
+  const setNarrationEndTime = useAudioStore((s) => s.setNarrationEndTime);
   const updateNarrationMeta = useAudioStore((s) => s.updateNarrationMeta);
   const replaceNarrationAudio = useAudioStore((s) => s.replaceNarrationAudio);
   const moveNarration = useAudioStore((s) => s.moveNarration);
@@ -152,6 +245,8 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
   const aiScript = useUIStore((s) => s.aiScript);
   const aiVoice = useUIStore((s) => s.aiVoice);
   const aiVoiceStyle = useUIStore((s) => s.aiVoiceStyle);
+  const aiNarrationScene = useUIStore((s) => s.aiNarrationScene);
+  const setAiNarrationScene = useUIStore((s) => s.setAiNarrationScene);
   const isAiLoading = useUIStore((s) => s.isAiLoading);
 
   const clearToast = useUIStore((s) => s.clearToast);
@@ -184,20 +279,75 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
   const captionSettings = useCaptionStore((s) => s.settings);
   const isCaptionLocked = useCaptionStore((s) => s.isLocked);
   const addCaption = useCaptionStore((s) => s.addCaption);
+  const addCaptions = useCaptionStore((s) => s.addCaptions);
+  const replaceCaptions = useCaptionStore((s) => s.replaceCaptions);
+  const shiftCaptions = useCaptionStore((s) => s.shiftCaptions);
   const updateCaption = useCaptionStore((s) => s.updateCaption);
+  const setCaptionFontSizeCustom = useCaptionStore((s) => s.setFontSizeCustom);
+  const setCaptionPositionCustom = useCaptionStore((s) => s.setPositionCustom);
   const removeCaption = useCaptionStore((s) => s.removeCaption);
   const moveCaption = useCaptionStore((s) => s.moveCaption);
+  const clearAllCaptions = useCaptionStore((s) => s.clearAllCaptions);
   const setCaptionEnabled = useCaptionStore((s) => s.setEnabled);
   const setCaptionFontSize = useCaptionStore((s) => s.setFontSize);
   const setCaptionFontStyle = useCaptionStore((s) => s.setFontStyle);
+  const setCaptionFontColor = useCaptionStore((s) => s.setFontColor);
+  const setCaptionStrokeColor = useCaptionStore((s) => s.setStrokeColor);
+  const setCaptionStrokeWidth = useCaptionStore((s) => s.setStrokeWidth);
   const setCaptionPosition = useCaptionStore((s) => s.setPosition);
   const setCaptionBlur = useCaptionStore((s) => s.setBlur);
+  const setCaptionBackgroundEnabled = useCaptionStore((s) => s.setBackgroundEnabled);
+  const setCaptionBackgroundColor = useCaptionStore((s) => s.setBackgroundColor);
+  const setCaptionBackgroundOpacity = useCaptionStore((s) => s.setBackgroundOpacity);
+  const setCaptionBackgroundRadius = useCaptionStore((s) => s.setBackgroundRadius);
   const setBulkFadeIn = useCaptionStore((s) => s.setBulkFadeIn);
   const setBulkFadeOut = useCaptionStore((s) => s.setBulkFadeOut);
   const setBulkFadeInDuration = useCaptionStore((s) => s.setBulkFadeInDuration);
   const setBulkFadeOutDuration = useCaptionStore((s) => s.setBulkFadeOutDuration);
   const toggleCaptionLock = useCaptionStore((s) => s.toggleLock);
   const resetCaptions = useCaptionStore((s) => s.resetCaptions);
+  // 動画タイトル（Issue #211・キャプションとは別管理）
+  const videoTitle = useCaptionStore((s) => s.title);
+  const updateVideoTitle = useCaptionStore((s) => s.updateTitle);
+  const setVideoTitleRange = useCaptionStore((s) => s.setTitleRange);
+  const resetVideoTitle = useCaptionStore((s) => s.resetTitle);
+
+  // プロジェクト全体ウォーターマーク（Issue #210・カードとは独立）
+  const watermarkOverlay = useOverlayStore((s) => s.watermark);
+  const setWatermarkImage = useOverlayStore((s) => s.setWatermarkImage);
+  const updateWatermark = useOverlayStore((s) => s.updateWatermark);
+  const setWatermarkRange = useOverlayStore((s) => s.setWatermarkRange);
+  const removeWatermarkImage = useOverlayStore((s) => s.removeWatermarkImage);
+  const resetWatermark = useOverlayStore((s) => s.resetWatermark);
+
+  // エンドロール（クリップの後に続く単色背景 + ロゴ）。ウォーターマークとは独立
+  const endrollOverlay = useOverlayStore((s) => s.endroll);
+  const setEndrollImage = useOverlayStore((s) => s.setEndrollImage);
+  const updateEndroll = useOverlayStore((s) => s.updateEndroll);
+  const removeEndrollImage = useOverlayStore((s) => s.removeEndrollImage);
+
+  /**
+   * タイムラインが伸びる秒数。無効・画像なしなら 0。
+   * 0 のとき totalDuration === clipsDuration となり、既存の挙動と完全に一致する。
+   */
+  const endrollDuration = useMemo(
+    () => getEndrollDuration(endrollOverlay),
+    [endrollOverlay],
+  );
+
+  /**
+   * 出力全体の長さ（クリップ + エンドロール）。
+   * シークバー範囲・再生終了判定・エクスポート尺・BGM の末尾フェードはこちらを使う。
+   */
+  const totalDuration = clipsDuration + endrollDuration;
+
+  /**
+   * プレビューがエンドロール区間を表示中か。
+   * 自動サムネイルのキャプチャ（先頭付近を本物の canvas へ描く）を見送る判定に使う。
+   * boolean にしておくことで、区間を出入りした時だけ effect が再評価される
+   * （currentTime そのものを依存にすると毎フレーム再実行されてしまう）。
+   */
+  const isPreviewInEndroll = endrollDuration > 0 && currentTime >= clipsDuration;
 
   // Log Store
   const logInfo = useLogStore((s) => s.info);
@@ -216,13 +366,24 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
   const [exportPreparationStep, setExportPreparationStep] = useState<ExportPreparationStep | null>(null);
   const [previewCacheStatus, setPreviewCacheStatus] = useState<PreviewCacheStatus>('idle');
   const [previewLoadingLabel, setPreviewLoadingLabel] = useState<string | undefined>(undefined);
+  const [captionGeneratingNarrationId, setCaptionGeneratingNarrationId] = useState<string | null>(
+    null,
+  );
 
   // Ref
   const mediaItemsRef = useRef<MediaItem[]>([]);
   const bgmRef = useRef<AudioTrack | null>(null);
   const narrationsRef = useRef<NarrationClip[]>([]);
   const totalDurationRef = useRef(0);
+  /** クリップだけの尺（エンドロールを含まない）。クリップ配置・active 判定に使う */
+  const clipsDurationRef = useRef(0);
+  // キャプションを描く直前のプレビューフレーム（キャプション設定のミニプレビュー用）。
+  // メインプレビューの canvas を直接使うと焼き込み済みキャプションと二重になる。
+  const captionFreeSnapshotRef = useRef(createCaptionFreeSnapshot());
   const currentTimeRef = useRef(0);
+  const projectPosterCaptureGenerationRef = useRef(0);
+  /** 自動ポスターの再キャプチャ判定用。並び替え・尺変更などでキーが変わったら先頭付近を取り直す */
+  const autoProjectPosterContentKeyRef = useRef<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const mediaElementsRef = useRef<Record<string, HTMLVideoElement | HTMLImageElement | HTMLAudioElement>>({});
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -233,6 +394,7 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
   const previewCacheGenerationRef = useRef(0);
   const previewCachePlaybackActiveRef = useRef(false);
   const previewCacheHasBuiltOnceRef = useRef(false);
+  const captionGeneratingNarrationIdRef = useRef<string | null>(null);
 
   // Audio Nodes
   const sourceNodesRef = useRef<Record<string, MediaElementAudioSourceNode>>({});
@@ -284,6 +446,11 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
 
   const captionsRef = useRef(captions);
   const captionSettingsRef = useRef(captionSettings);
+  const videoTitleRef = useRef(videoTitle);
+  const watermarkOverlayRef = useRef<WatermarkOverlay>(watermarkOverlay);
+  const watermarkImageRef = useRef<HTMLImageElement | null>(null);
+  const endrollOverlayRef = useRef<EndrollOverlay>(endrollOverlay);
+  const endrollImageRef = useRef<HTMLImageElement | null>(null);
 
   // --- 生成済み export クリアヘルパー ---
   // 停止・再生・編集操作時に呼び出し、古いダウンロードボタンを消す。
@@ -326,6 +493,146 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     logInfo('SYSTEM', 'preview paused before edit', { reason });
   }, [clearGeneratedExport, isProcessing, pause, logInfo]);
 
+  const handleAddCaptionsFromNarration = useCallback(async (id: string) => {
+    if (captionGeneratingNarrationIdRef.current !== null) return;
+    if (isCaptionLocked) {
+      showToast('キャプションのロックを解除してから追加してください。');
+      return;
+    }
+    const clip = narrations.find((item) => item.id === id);
+    const { stripDeliveryMarkers } = await import('../utils/narrationDelivery');
+    const script = stripDeliveryMarkers(clip?.aiScript ?? '').trim();
+    if (!clip || !script) {
+      showToast('このナレーションにはキャプションに使える原稿がありません。');
+      return;
+    }
+
+    const playback = resolveEffectiveAudioClipPlayback(clip, totalDuration);
+    if (playback.isDisabled || playback.effectivePlayableDuration <= 0) {
+      showToast('ナレーションを動画の再生範囲内へ配置してから追加してください。');
+      return;
+    }
+
+    const initialPlan = buildNarrationCaptionPlan({
+      text: script,
+      startTime: playback.startTime,
+      endTime: playback.effectiveTimelineEnd,
+    });
+    if (initialPlan.length === 0) {
+      showToast('キャプションカードを作成できませんでした。');
+      return;
+    }
+
+    captionGeneratingNarrationIdRef.current = id;
+    setCaptionGeneratingNarrationId(id);
+
+    let waveformAnalysis: Awaited<ReturnType<typeof analyzeNarrationWaveform>> | null = null;
+    let analysisFailed = false;
+    try {
+      if (appFlavor === 'standard' && initialPlan.length > 1) {
+        try {
+          waveformAnalysis = await analyzeNarrationWaveform(clip);
+        } catch (error) {
+          analysisFailed = true;
+          logWarn('AUDIO', 'キャプション生成用のナレーション無音解析に失敗', {
+            clipId: clip.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      // 解析中に削除・再生成・トリミングされた場合は、現在のクリップ状態を基準に作り直す。
+      const currentClip = useAudioStore.getState().narrations.find((item) => item.id === id);
+      const currentScript = stripDeliveryMarkers(currentClip?.aiScript ?? '').trim();
+      if (!currentClip || !currentScript) {
+        showToast('対象のナレーションが変更されたため、キャプションを追加しませんでした。');
+        return;
+      }
+      if (useCaptionStore.getState().isLocked) {
+        showToast('キャプションのロックを解除してから追加してください。');
+        return;
+      }
+      if (useAudioStore.getState().isNarrationLocked) {
+        showToast('ナレーションのロックを解除してから追加してください。');
+        return;
+      }
+
+      const currentPlayback = resolveEffectiveAudioClipPlayback(
+        currentClip,
+        useMediaStore.getState().totalDuration,
+      );
+      if (currentPlayback.isDisabled || currentPlayback.effectivePlayableDuration <= 0) {
+        showToast('ナレーションを動画の再生範囲内へ配置してから追加してください。');
+        return;
+      }
+
+      const basePlan = buildNarrationCaptionPlan({
+        text: currentScript,
+        startTime: currentPlayback.startTime,
+        endTime: currentPlayback.effectiveTimelineEnd,
+      });
+      if (basePlan.length === 0) {
+        showToast('キャプションカードを作成できませんでした。');
+        return;
+      }
+
+      const sourceUnchanged =
+        currentClip.file === clip.file &&
+        currentClip.url === clip.url &&
+        currentClip.blobUrl === clip.blobUrl &&
+        currentClip.duration === clip.duration;
+      const silenceCandidates =
+        waveformAnalysis && sourceUnchanged
+          ? mapNarrationSilencesToTimeline({
+              silenceCandidates: waveformAnalysis.splitPoints,
+              timelineStart: currentPlayback.startTime,
+              trimStart: currentPlayback.trimStart,
+              trimEnd: currentPlayback.effectiveTrimEnd,
+            })
+          : [];
+      const snapped = snapNarrationCaptionPlanToSilences({
+        plan: basePlan,
+        silenceCandidates,
+      });
+
+      pausePreviewBeforeEdit('add-narration-captions');
+      addCaptions(snapped.plan);
+      if (snapped.silentGapCount > 0) {
+        showToast(
+          `キャプションカードを${snapped.plan.length}枚追加し、${snapped.snappedBoundaryCount}箇所を無音に合わせました。そのうち${snapped.silentGapCount}箇所は中央をキャプションなしにしています。`,
+          5000,
+        );
+      } else if (snapped.snappedBoundaryCount > 0) {
+        showToast(
+          `キャプションカードを${snapped.plan.length}枚追加し、${snapped.snappedBoundaryCount}箇所を短い無音の中央で切り替えました。`,
+          5000,
+        );
+      } else if (analysisFailed) {
+        showToast(
+          `波形を解析できなかったため、文字数比でキャプションカードを${snapped.plan.length}枚追加しました。各カードで微調整できます。`,
+          5000,
+        );
+      } else {
+        showToast(
+          `文字数比を基準にキャプションカードを${snapped.plan.length}枚追加しました。各カードで微調整できます。`,
+          5000,
+        );
+      }
+    } finally {
+      captionGeneratingNarrationIdRef.current = null;
+      setCaptionGeneratingNarrationId(null);
+    }
+  }, [
+    addCaptions,
+    appFlavor,
+    isCaptionLocked,
+    logWarn,
+    narrations,
+    pausePreviewBeforeEdit,
+    showToast,
+    totalDuration,
+  ]);
+
   const withPreviewPause = useCallback(<T extends unknown[]>(reason: string, fn: (...args: T) => void) => {
     return (...args: T) => {
       pausePreviewBeforeEdit(reason);
@@ -333,36 +640,110 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     };
   }, [pausePreviewBeforeEdit]);
 
+  /**
+   * 再生を止めずに編集を反映する（音量など連続値スライダー用）。
+   *
+   * 音量スライダーは onChange をドラッグ中ずっと連続発火するため、withPreviewPause だと
+   * 1 目盛ごとに pause() + cancelAnimationFrame() が走り、頻繁に動かすほど再生がカクつく。
+   * 音量は「再生を聴きながら合わせたい」値なので、一時停止しない方が UX 上も正しい。
+   * 生成済みエクスポートの破棄だけは従来どおり行い、出力と編集内容の乖離を防ぐ。
+   */
+  const withoutPreviewPause = useCallback(<T extends unknown[]>(reason: string, fn: (...args: T) => void) => {
+    return (...args: T) => {
+      clearGeneratedExport(`edit:${reason}`);
+      fn(...args);
+    };
+  }, [clearGeneratedExport]);
+
+  /**
+   * 連続値スライダー版の `onBeforeEdit`。
+   *
+   * BgmClipList のように子側でストアを直接呼ぶ場合は、`withoutPreviewPause` のラップではなく
+   * 「編集直前フック」だけを差し替える。pausePreviewBeforeEdit と同じ位置に置き換わり、
+   * 一時停止せずエクスポート破棄だけを行う。
+   */
+  const clearGeneratedExportForContinuousEdit = useCallback((reason: string) => {
+    clearGeneratedExport(`edit:${reason}`);
+  }, [clearGeneratedExport]);
+
+  const handleEndrollImageSelect = useCallback((file: File) => {
+    const supportedMimeTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+    if (!supportedMimeTypes.has(file.type)) {
+      setError('エンドロールには PNG・JPEG・WebP 画像を選択してください');
+      return;
+    }
+    pausePreviewBeforeEdit('set-endroll-image');
+    setEndrollImage(file);
+    showToast('エンドロール画像を設定しました');
+  }, [pausePreviewBeforeEdit, setEndrollImage, setError, showToast]);
+
+  const handleWatermarkImageSelect = useCallback((file: File) => {
+    const supportedMimeTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+    if (!supportedMimeTypes.has(file.type)) {
+      setError('ウォーターマークには PNG・JPEG・WebP 画像を選択してください');
+      return;
+    }
+    pausePreviewBeforeEdit('set-watermark-image');
+    setWatermarkImage(file, totalDuration);
+    showToast('ウォーターマーク画像を設定しました');
+  }, [pausePreviewBeforeEdit, setError, setWatermarkImage, showToast, totalDuration]);
+
   // 描画が遅延実行されても最新状態を参照できるようにする
   captionsRef.current = captions;
   captionSettingsRef.current = captionSettings;
+  videoTitleRef.current = videoTitle;
+  watermarkOverlayRef.current = watermarkOverlay;
+  // レンダー中に同期する（再描画 effect より先に確実へ反映させるため。
+  // useEffect で代入すると effect の実行順に依存し、1 フレーム古い値で描くことがある）
+  endrollOverlayRef.current = endrollOverlay;
 
   const platformCapabilities = useMemo(() => previewRuntime.getPlatformCapabilities(), [previewRuntime]);
   const previewPlatformPolicy = useMemo(
     () => previewRuntime.getPreviewPlatformPolicy(platformCapabilities),
     [platformCapabilities, previewRuntime]
   );
+
+  // BGM クリップ（複数BGM・standard 限定）はナレーションと同形のクリップとして
+  // 同じ再生・書き出しパイプライン（loader / engine / export音声ソース）へマージして流す。
+  // iOS Safari（apple-safari）ではマージしない（BGM クリップは無視される）。
+  const pipelineNarrations = useMemo(() => {
+    if (platformCapabilities.isIosSafari || bgmClips.length === 0) return narrations;
+    return [...narrations, ...bgmClips];
+  }, [bgmClips, narrations, platformCapabilities.isIosSafari]);
+
+  // レガシー単一 BGM を standard フレーバーではクリップ形式へ自動移行する。
+  // bgmClips が既にある場合も呼ぶ（保存/復元で併存する iOS 互換ミラー bgm を
+  // ストア側で破棄し、1 曲目の二重再生を防ぐ）。
+  useEffect(() => {
+    if (platformCapabilities.isIosSafari) return;
+    if (bgm) {
+      migrateLegacyBgmToClips(totalDuration);
+    }
+  }, [bgm, migrateLegacyBgmToClips, platformCapabilities.isIosSafari, totalDuration]);
   const useAndroidPreviewCacheForPlayback = useMemo(
-    () => shouldUseAndroidPreviewCache({
+    () => previewRuntime.shouldUsePreviewCache({
       isAndroid: platformCapabilities.isAndroid,
       isIosSafari: platformCapabilities.isIosSafari,
       isExportMode: false,
       mediaItems,
     }),
-    [mediaItems, platformCapabilities.isAndroid, platformCapabilities.isIosSafari],
+    [mediaItems, platformCapabilities.isAndroid, platformCapabilities.isIosSafari, previewRuntime],
   );
   const previewCacheKey = useMemo(
-    () => createAndroidPreviewCacheKey({
+    () => previewRuntime.createPreviewCacheKey({
       mediaItems,
       bgm,
-      narrations,
+      narrations: pipelineNarrations,
       captions,
       captionSettings,
+      // タイトル（Issue #211）もキャッシュ動画へ焼き込まれるためキーに含める
+      videoTitle,
+      watermarkOverlay,
       canvasWidth,
       canvasHeight,
       fps: 30,
     }),
-    [bgm, captionSettings, captions, mediaItems, narrations, canvasWidth, canvasHeight],
+    [bgm, captionSettings, captions, videoTitle, watermarkOverlay, mediaItems, pipelineNarrations, canvasWidth, canvasHeight, previewRuntime],
   );
   const supportsShowSaveFilePicker = platformCapabilities.supportsShowSaveFilePicker;
   const supportsShowOpenFilePicker = platformCapabilities.supportsShowOpenFilePicker;
@@ -370,14 +751,10 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
   const refreshSaveHealth = useProjectStore((s) => s.refreshSaveHealth);
 
   const mediaTimelineRanges = useMemo(() => {
-    let timelineStart = 0;
+    // ディゾルブ（重ねる）トランジションのオーバーラップを考慮（store の totalDuration と同一規約）
     const ranges: Record<string, { start: number; end: number }> = {};
-    for (const item of mediaItems) {
-      const duration = Number.isFinite(item.duration) ? Math.max(0, item.duration) : 0;
-      const start = timelineStart;
-      const end = start + duration;
-      ranges[item.id] = { start, end };
-      timelineStart = end;
+    for (const range of computeTransitionTimelineRanges(mediaItems)) {
+      ranges[range.id] = { start: range.start, end: range.end };
     }
     return ranges;
   }, [mediaItems]);
@@ -678,12 +1055,94 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     previewPlatformPolicy,
     isIosSafari: platformCapabilities.isIosSafari,
     bgm,
-    narrations,
+    narrations: pipelineNarrations,
     isProcessing,
     getAudioContext,
     logInfo,
     logWarn,
   });
+
+  // Issue #209: export 後は共有 <video> を DOM remount して decoder を作り直す。
+  // 同一要素の hard src 再設定は previewlog2 で ready 直後に readyState1+seeking 再 wedge した。
+  // flavors への import は ESLint 境界違反のため待ちロジックはここに閉じる（pure helper は engine 側テスト用）。
+  const mediaRemountGenerationRef = useRef(0);
+  const remountSharedPreviewMedia = useCallback(async (): Promise<'ready' | 'timeout' | 'cancelled'> => {
+    const generation = ++mediaRemountGenerationRef.current;
+    const timeoutMs = 5000;
+    const pollMs = 40;
+
+    Object.values(mediaElementsRef.current).forEach((el) => {
+      if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) {
+        try {
+          (el as HTMLMediaElement).pause();
+        } catch {
+          /* ignore */
+        }
+      }
+    });
+
+    // MediaElementSource は要素に 1 回だけ。古い要素のノードを破棄してから DOM を作り直す。
+    Object.keys(sourceNodesRef.current).forEach((id) => {
+      try {
+        detachAudioNode(id);
+      } catch {
+        /* ignore */
+      }
+    });
+    Object.keys(pendingAudioDetachTimersRef.current).forEach((id) => {
+      clearTimeout(pendingAudioDetachTimersRef.current[id]);
+      delete pendingAudioDetachTimersRef.current[id];
+    });
+    sourceElementsRef.current = {};
+
+    setReloadKey((k) => k + 1);
+
+    const waitUntil = Date.now() + timeoutMs;
+    let result: 'ready' | 'timeout' | 'cancelled' = 'timeout';
+    while (Date.now() < waitUntil) {
+      if (mediaRemountGenerationRef.current !== generation) {
+        result = 'cancelled';
+        break;
+      }
+      const videos = mediaItemsRef.current.filter((item) => item.type === 'video');
+      if (videos.length === 0) {
+        result = 'ready';
+        break;
+      }
+      let allReady = true;
+      for (const item of videos) {
+        const el = mediaElementsRef.current[item.id] as HTMLVideoElement | undefined;
+        if (!el || el.readyState < 1 || el.error) {
+          allReady = false;
+          break;
+        }
+      }
+      if (allReady) {
+        for (const item of videos) {
+          const el = mediaElementsRef.current[item.id] as HTMLVideoElement | undefined;
+          if (!el) continue;
+          const target = Number.isFinite(item.trimStart) ? Math.max(0, item.trimStart) : 0;
+          try {
+            if (Math.abs(el.currentTime - target) > 0.05) {
+              el.currentTime = target;
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        result = 'ready';
+        break;
+      }
+      await new Promise<void>((r) => setTimeout(r, pollMs));
+    }
+
+    logInfo('RENDER', 'preview.postExport.mediaRemount.wait', {
+      result,
+      generation,
+      videoCount: mediaItemsRef.current.filter((item) => item.type === 'video').length,
+    });
+    return result;
+  }, [detachAudioNode, logInfo]);
 
   const {
     handleMediaElementLoaded,
@@ -696,11 +1155,20 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
   } = previewRuntime.usePreviewEngine({
     captions,
     captionSettings,
+    videoTitle,
+    watermarkOverlay,
     mediaItemsRef,
     bgmRef,
     narrationsRef,
     captionsRef,
     captionSettingsRef,
+    videoTitleRef,
+    watermarkOverlayRef,
+    watermarkImageRef,
+    endrollOverlayRef,
+    endrollImageRef,
+    clipsDurationRef,
+    captionFreeSnapshotRef,
     totalDurationRef,
     currentTimeRef,
     canvasRef,
@@ -773,6 +1241,7 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     logInfo,
     logWarn,
     logDebug,
+    remountSharedPreviewMedia,
   });
 
   // --- 状態同期: Zustandの状態をRefに同期 ---
@@ -780,7 +1249,9 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
   useEffect(() => {
     mediaItemsRef.current = mediaItems;
     totalDurationRef.current = totalDuration;
-  }, [mediaItems, totalDuration]);
+    // クリップ配置用（エンドロールを含まない）。エンドロール無効時は totalDuration と同値
+    clipsDurationRef.current = clipsDuration;
+  }, [mediaItems, totalDuration, clipsDuration]);
 
   // --- 再描画トリガー: メディア構成変更時のキャンバス更新 ---
   // 目的: メディアの追加・削除・リロード時にプレビューを更新
@@ -806,6 +1277,226 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     return () => clearTimeout(timeoutId);
   }, [mediaItems.length, totalDuration, reloadKey, isPlaying, isProcessing, renderFrame, setCurrentTime]);
 
+  // --- 自動ポスター: 指定タイムライン時刻のアクティブメディア要素を引く ---
+  // 並び替え直後は mediaItems の順序が変わるため、id ではなく時刻から解決する。
+  const resolveActivePosterMediaElement = useCallback(
+    (timelineTime: number): HTMLVideoElement | HTMLImageElement | null => {
+      const items = mediaItemsRef.current;
+      if (items.length === 0) return null;
+      const activeItem =
+        items.find((item) => {
+          const range = mediaTimelineRanges[item.id];
+          if (!range) return false;
+          return timelineTime >= range.start && timelineTime < range.end;
+        })
+        // 範囲から外れた場合（総尺境界など）は先頭クリップを対象にする
+        ?? items[0];
+      const element = mediaElementsRef.current[activeItem.id];
+      if (!element || element instanceof HTMLAudioElement) return null;
+      return element;
+    },
+    [mediaTimelineRanges],
+  );
+
+  // --- 自動ポスター: 要素が canvas へ描画可能かを判定する ---
+  // preview engine の描画条件（readyState >= 2 && !seeking）と揃える。
+  const isPosterMediaElementDrawable = useCallback(
+    (element: HTMLVideoElement | HTMLImageElement): boolean => {
+      if (element instanceof HTMLImageElement) {
+        return element.complete && element.naturalWidth > 0;
+      }
+      return (
+        element.readyState >= 2
+        && !element.seeking
+        && element.videoWidth > 0
+        && element.videoHeight > 0
+      );
+    },
+    [],
+  );
+
+  // --- 自動プロジェクトポスター: 先頭付近の内容が変わったら再キャプチャ ---
+  // 目的: 並び替え・追加・削除・尺/トリム変更で先頭付近の映像が変わっても、
+  //       自動モードなら書き出し用 dataUrl と UI を新しい先頭付近へ追従させる。
+  // 注意: 手動モードは触らない。再生/書き出し中はキーを進めず、停止後に再試行する。
+  //       キャプチャはシーク完了を待ち、黒を掴んだら撮り直す（黒サムネ対策）。
+  useEffect(() => {
+    if (!uiCapabilities.supportsProjectPoster) {
+      autoProjectPosterContentKeyRef.current = null;
+      return;
+    }
+    if (projectPosterMode !== 'auto') {
+      autoProjectPosterContentKeyRef.current = null;
+      return;
+    }
+
+    const contentKey = buildAutoProjectPosterContentKey(
+      mediaItems,
+      totalDuration,
+      aspectRatio,
+    );
+    if (contentKey === autoProjectPosterContentKeyRef.current) return;
+    if (isPlaying || isProcessing) return;
+    // プレビューがエンドロール区間にあるときは撮らない。
+    // キャプチャは「先頭付近を本物の canvas へ描いて撮り、元の位置へ戻す」方式のため、
+    // エンドロール表示中にサイズ等を変えると、その一瞬だけクリップの映像が見えてしまう。
+    // ここで見送っても contentKey を進めないので、本編へ戻った時点で撮り直される。
+    if (isPreviewInEndroll) return;
+
+    autoProjectPosterContentKeyRef.current = contentKey;
+    const captureGeneration = ++projectPosterCaptureGenerationRef.current;
+
+    if (mediaItems.length === 0 || totalDuration <= 0) {
+      resetProjectPosterToAuto(0, null, aspectRatio);
+      return;
+    }
+
+    const previousTime = currentTimeRef.current;
+    // 表示上の自動時刻は先頭付近だが、キャプチャは preview engine の
+    // 先頭強制黒クリア帯（time <= 0.05）の外で撮る（黒画像対策）。
+    const autoTime = resolveAutoProjectPosterCaptureTime(totalDuration);
+    // タイムライン時刻だけ先に合わせ、画像はキャプチャ完了まで旧値を残してチラつきを抑える
+    resetProjectPosterToAuto(
+      totalDuration,
+      useMediaStore.getState().projectPosterDataUrl,
+      aspectRatio,
+    );
+
+    let disposed = false;
+    const timeoutIds: number[] = [];
+    const rafIds: number[] = [];
+
+    const isStale = () =>
+      disposed
+      || projectPosterCaptureGenerationRef.current !== captureGeneration
+      || useMediaStore.getState().projectPosterMode !== 'auto';
+
+    const delay = (ms: number) =>
+      new Promise<void>((resolve) => {
+        timeoutIds.push(window.setTimeout(resolve, ms));
+      });
+
+    /**
+     * 先頭付近のアクティブ動画がシーク完了して描画可能になるまで待つ。
+     * rAF 1 回だけでは seek が終わらず、preview engine の描画条件
+     * （readyState >= 2 && !seeking）を満たさないまま黒を撮っていた。
+     */
+    const waitForActiveMediaDrawable = async (): Promise<void> => {
+      const deadline = Date.now() + AUTO_POSTER_MEDIA_SETTLE_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        if (isStale()) return;
+        const element = resolveActivePosterMediaElement(autoTime);
+        // 対象要素を特定できない場合は待っても状況が変わらないので抜ける
+        if (!element) return;
+        if (isPosterMediaElementDrawable(element)) return;
+        await delay(AUTO_POSTER_MEDIA_SETTLE_POLL_MS);
+      }
+    };
+
+    /**
+     * サムネ用フレームを撮る。
+     *
+     * **同期ブロック内で「撮影用フレームを描く → 読み取る → 表示中フレームへ描き戻す」
+     * まで完了させる**のが要点。間に await を挟むとブラウザがそこで描画してしまい、
+     * 拡大・縮小などの調整中に「別の時刻のフレーム」が一瞬見えてチラつく。
+     * rAF コールバック内で完結させれば、ユーザーには一度も表示されない。
+     */
+    const captureOnce = async (): Promise<string | null> => {
+      if (isStale()) return null;
+      // 描画・読み取り・復帰を 1 つの rAF 内で行い、途中経過を絶対に見せない
+      const dataUrl = await new Promise<string | null>((resolve) => {
+        rafIds.push(requestAnimationFrame(() => {
+          if (isStale()) {
+            resolve(null);
+            return;
+          }
+          const canvas = canvasRef.current;
+          if (!canvas) {
+            resolve(null);
+            return;
+          }
+          renderFrame(autoTime, false);
+          // 黒（＝シーク未完了・描画スキップ）を掴んだら呼び出し元で撮り直す
+          const captured = isCanvasEffectivelyBlank(canvas)
+            ? null
+            : createPosterDataUrlFromCanvas(canvas);
+          // 同じフレーム内で表示中の位置へ戻す（ここまで画面には反映されない）
+          renderFrame(previousTime, false);
+          resolve(captured);
+        }));
+      });
+      return dataUrl;
+    };
+
+    const runCapture = async () => {
+      await delay(AUTO_POSTER_CAPTURE_INITIAL_DELAY_MS);
+      if (isStale()) return;
+
+      // 対象時刻の映像要素へシークを促す。ここで描いた結果は表示させたくないので、
+      // 同じ同期ブロック内で必ず表示中の位置へ戻す（await を挟むと画面に出てしまう）。
+      renderFrame(autoTime, false);
+      renderFrame(previousTime, false);
+      await waitForActiveMediaDrawable();
+      if (isStale()) return;
+
+      let dataUrl: string | null = null;
+      for (let attempt = 0; attempt < AUTO_POSTER_CAPTURE_MAX_ATTEMPTS; attempt++) {
+        dataUrl = await captureOnce();
+        if (dataUrl || isStale()) break;
+        // 黒を掴んだ: 少し待って描画・シークの落ち着きを待ち再試行
+        await delay(AUTO_POSTER_CAPTURE_RETRY_DELAY_MS);
+        await waitForActiveMediaDrawable();
+      }
+
+      if (isStale()) return;
+
+      // 全試行で黒だった場合は既存画像を維持する（黒で上書きしない）。
+      if (dataUrl) {
+        setProjectPosterDataUrl(dataUrl, aspectRatio);
+      } else {
+        logWarn('MEDIA', '自動サムネイルのキャプチャが黒フレームのため既存画像を維持', {
+          autoTime,
+          totalDuration,
+          attempts: AUTO_POSTER_CAPTURE_MAX_ATTEMPTS,
+        });
+      }
+
+      // プレビュー位置を動かさない（自動更新は裏で先頭付近だけ撮る）。
+      // canvas 自体は captureOnce 内で表示中フレームへ戻し済みだが、
+      // 状態（currentTime）の整合はここで最終的に担保する。
+      if (Math.abs(previousTime - autoTime) > 0.001) {
+        currentTimeRef.current = previousTime;
+        setCurrentTime(previousTime);
+        renderFrame(previousTime, false);
+      }
+    };
+
+    void runCapture();
+
+    return () => {
+      disposed = true;
+      timeoutIds.forEach((id) => window.clearTimeout(id));
+      rafIds.forEach((id) => cancelAnimationFrame(id));
+    };
+  }, [
+    uiCapabilities.supportsProjectPoster,
+    projectPosterMode,
+    mediaItems,
+    totalDuration,
+    aspectRatio,
+    isPlaying,
+    isProcessing,
+    // エンドロール区間を抜けたら、見送ったキャプチャを撮り直す
+    isPreviewInEndroll,
+    renderFrame,
+    resetProjectPosterToAuto,
+    setProjectPosterDataUrl,
+    setCurrentTime,
+    resolveActivePosterMediaElement,
+    isPosterMediaElementDrawable,
+    logWarn,
+  ]);
+
   // --- BGM状態の同期 ---
   // 目的: BGMトラックの最新状態をRefに保持
   useEffect(() => {
@@ -815,8 +1506,8 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
   // --- ナレーション状態の同期 ---
   // 目的: ナレーショントラックの最新状態をRefに保持
   useEffect(() => {
-    narrationsRef.current = narrations;
-  }, [narrations]);
+    narrationsRef.current = pipelineNarrations;
+  }, [pipelineNarrations]);
 
   // --- コンポーネントアンマウント時のクリーンアップ ---
   // 目的: メモリリークを防止し、リソースを適切に解放
@@ -1072,25 +1763,25 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     }
     setAiLoading(true);
     try {
-      const transcript = aiScript.trim();
-      const styleText = aiVoiceStyle.trim();
-      const normalizedStyleText = styleText
-        // 先頭/末尾に括弧が入力されていても二重括弧にならないように整形
-        .replace(/^[\s()（）]+/, '')
-        .replace(/[\s()（）]+$/, '');
-      const styleDirectiveText = normalizedStyleText ? `（${normalizedStyleText}）` : '';
-      const styledText = `${styleDirectiveText}${transcript}`;
-      const styledPrompt = normalizedStyleText
-        ? [
-            'Generate Japanese TTS audio.',
-            'The leading parenthesized style directive is NOT part of narration and must never be spoken.',
-            'Speak only the narration body that follows the directive.',
-            'Do not add extra words.',
-            `Input: ${styledText}`,
-          ].join('\n')
-        : `Say the following Japanese text:\n${transcript}`;
-      const plainPrompt = `Say the following Japanese text:\n${transcript}`;
-      const strictPrompt = `TTS the following text exactly as written. Do not add any extra words.\n${transcript}`;
+      // 場面 + 区間語り口調を 1 本の TTS プロンプトへ（原稿は単一テキスト＋マーカー）
+      const { buildNarrationTtsPrompt, stripDeliveryMarkers } = await import('../utils/narrationDelivery');
+      const sceneText = (useUIStore.getState().aiNarrationScene || '').trim();
+      // 旧「声の調子」は場面未設定時のフォールバックとして残す
+      const legacyStyle = aiVoiceStyle.trim();
+      const effectiveScene = sceneText || legacyStyle;
+      const delivery = buildNarrationTtsPrompt({
+        scene: effectiveScene,
+        script: aiScript,
+      });
+      const plainText = delivery.plainText || stripDeliveryMarkers(aiScript).trim();
+      if (!plainText) {
+        setError('読み上げる原稿が空です。語り口調の記号だけの状態になっていないか確認してください。');
+        return;
+      }
+
+      const styledPrompt = delivery.prompt;
+      const plainPrompt = `Say the following Japanese text:\n${plainText}`;
+      const strictPrompt = `TTS the following text exactly as written. Do not add any extra words.\n${plainText}`;
 
       const requestTts = (text: string) =>
         fetch(`${GEMINI_API_BASE_URL}/${GEMINI_TTS_MODEL}:generateContent`, {
@@ -1147,7 +1838,7 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
         };
       };
 
-      const attempts: TtsAttempt[] = styleText
+      const attempts: TtsAttempt[] = delivery.hasDeliveryControl
         ? [
             { label: 'style', prompt: styledPrompt, usedStyle: true },
             { label: 'plain', prompt: plainPrompt, usedStyle: false },
@@ -1217,8 +1908,8 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
         throw new Error(`音声データを取得できませんでした${reasonSuffix}`);
       }
 
-      if (styleText && resolvedAttempt && !resolvedAttempt.usedStyle) {
-        showToast('声の調子指定は適用できなかったため、通常の読み上げで生成しました。', 5000);
+      if (delivery.hasDeliveryControl && resolvedAttempt && !resolvedAttempt.usedStyle) {
+        showToast('場面・語り口調の指定は適用できなかったため、通常の読み上げで生成しました。', 5000);
       }
 
       const binaryString = window.atob(resolvedInlineData.data);
@@ -1249,6 +1940,7 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
           { type: 'audio/wav' },
         );
         const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
+        const sceneForSave = useUIStore.getState().aiNarrationScene || '';
         if (editingNarrationId) {
           replaceNarrationAudio(editingNarrationId, {
             file: narrationFile,
@@ -1260,11 +1952,13 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
             aiScript,
             aiVoice,
             aiVoiceStyle,
+            aiNarrationScene: sceneForSave,
           });
           updateNarrationMeta(editingNarrationId, {
             aiScript,
             aiVoice,
             aiVoiceStyle,
+            aiNarrationScene: sceneForSave,
           });
           setEditingNarrationId(null);
         } else {
@@ -1279,6 +1973,7 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
               aiScript,
               aiVoice,
               aiVoiceStyle,
+              aiNarrationScene: sceneForSave,
             })
           );
         }
@@ -1393,10 +2088,23 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
       let val = parseFloat(value);
       if (isNaN(val)) val = 0;
 
+      const before = mediaItems.find((v) => v.id === id);
+      const wasManual = before?.type === 'video' && before.thumbnailMode === 'manual';
+
       pausePreviewBeforeEdit('update-video-trim');
 
-      // ストアを更新
+      // ストアを更新（手動サムネイルが範囲外なら auto へフォールバック）
       updateVideoTrim(id, type, val);
+
+      if (wasManual) {
+        const after = useMediaStore.getState().mediaItems.find((v) => v.id === id);
+        if (after?.thumbnailMode !== 'manual') {
+          showToast(
+            '手動設定した位置がトリミング範囲外になったため、サムネイルを自動設定に戻しました。',
+            5000
+          );
+        }
+      }
 
       // 対象動画の再生位置をトリミング位置に合わせる
       const item = mediaItems.find((v) => v.id === id);
@@ -1412,8 +2120,257 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
         }
       }
     },
-    [pausePreviewBeforeEdit, updateVideoTrim, mediaItems]
+    [pausePreviewBeforeEdit, updateVideoTrim, mediaItems, showToast]
   );
+
+  // --- プレビュー現在位置 → 動画トリム開始/終了 ---
+  // 目的: プレビューで確認したフレームを、元動画上の trimStart/trimEnd へ反映する
+  // 計算: sourcePosition = sourceTrimStart + previewPosition（再トリムでも有効区間基準）
+  const handleSetVideoTrimFromCurrent = useCallback(
+    (id: string, type: 'start' | 'end') => {
+      const item = mediaItems.find((v) => v.id === id);
+      if (!item || item.type !== 'video') return;
+
+      const range = mediaTimelineRanges[id] ?? { start: 0, end: item.duration };
+      const previewPosition = currentTimeRef.current - range.start;
+      const nextTrim = computeVideoTrimFromPreviewPosition({
+        sourceTrimStart: item.trimStart,
+        sourceTrimEnd: item.trimEnd,
+        originalDuration: item.originalDuration,
+        previewPosition,
+        type,
+        playbackSpeed: item.playbackSpeed,
+      });
+      if (!nextTrim) return;
+
+      const wasManual = item.thumbnailMode === 'manual';
+      pausePreviewBeforeEdit(`set-video-trim-from-current-${type}`);
+      updateVideoTrim(id, type, type === 'start' ? nextTrim.start : nextTrim.end);
+
+      if (wasManual) {
+        const after = useMediaStore.getState().mediaItems.find((v) => v.id === id);
+        if (after?.thumbnailMode !== 'manual') {
+          showToast(
+            '手動設定した位置がトリミング範囲外になったため、サムネイルを自動設定に戻しました。',
+            5000
+          );
+        }
+      }
+
+      // タイムライン位置を新しい有効範囲内へ補正
+      // - 開始点変更: そのフレームが新クリップ先頭になるのでクリップ先頭へ
+      // - 終了点変更: ちょうど終端だと次クリップ扱いになるため、終端直前へ
+      // nextTrim.duration はソース尺。タイムライン尺は倍速で割る
+      const timelineClipDuration = computeTimelineDurationFromSource(
+        nextTrim.duration,
+        item.playbackSpeed,
+      );
+      const newTimelineStart = range.start;
+      const newTimelineEnd = range.start + timelineClipDuration;
+      let nextTimelineTime: number;
+      if (type === 'start') {
+        nextTimelineTime = newTimelineStart;
+      } else {
+        nextTimelineTime = Math.max(newTimelineStart, Math.min(currentTimeRef.current, newTimelineEnd - 0.001));
+      }
+      // プロジェクト全体が短くなった場合も totalDuration を超えない
+      const clampedTimelineTime = Math.max(0, Math.min(nextTimelineTime, newTimelineEnd));
+      currentTimeRef.current = clampedTimelineTime;
+      setCurrentTime(clampedTimelineTime);
+
+      const el = mediaElementsRef.current[id] as HTMLVideoElement | undefined;
+      if (el && el.tagName === 'VIDEO' && !el.seeking) {
+        const seekTime = type === 'start'
+          ? nextTrim.start
+          : Math.max(nextTrim.start, nextTrim.end - 0.1);
+        if (Number.isFinite(seekTime)) {
+          el.currentTime = Math.max(0, Math.min(item.originalDuration, seekTime));
+        }
+      }
+
+      // 尺変更後のプレビューを即時反映
+      requestAnimationFrame(() => {
+        renderFrame(currentTimeRef.current, false);
+      });
+    },
+    [
+      mediaItems,
+      mediaTimelineRanges,
+      pausePreviewBeforeEdit,
+      updateVideoTrim,
+      setCurrentTime,
+      renderFrame,
+      showToast,
+    ]
+  );
+
+  // --- プロジェクトポスター（アプリ内サムネ）をプレビュー現在フレームで手動設定 ---
+  // タイムライン全体の現在位置を対象にする（複数クリップ合成後の1本の動画として扱う）。
+  // ※エクスプローラーのファイルアイコンには埋め込まれない（OS が動画から別途生成する）。
+  const handleSetProjectPosterFromCurrent = useCallback(() => {
+    if (mediaItems.length === 0 || totalDuration <= 0) return;
+    pausePreviewBeforeEdit('set-project-poster-from-current');
+    const captureGeneration = ++projectPosterCaptureGenerationRef.current;
+    // 停止描画を確定してからキャプチャ（再生中のブレ防止）
+    requestAnimationFrame(() => {
+      if (projectPosterCaptureGenerationRef.current !== captureGeneration) return;
+      renderFrame(currentTimeRef.current, false);
+      requestAnimationFrame(() => {
+        if (projectPosterCaptureGenerationRef.current !== captureGeneration) return;
+        const canvas = canvasRef.current;
+        const dataUrl = canvas ? createPosterDataUrlFromCanvas(canvas) : null;
+        if (!dataUrl) {
+          showToast('サムネイル画像の取得に失敗しました。もう一度お試しください。', 4000);
+          return;
+        }
+        setProjectPosterManual(currentTimeRef.current, dataUrl, aspectRatio);
+        showToast('現在のフレームをプロジェクトのサムネイルに設定しました。', 3000);
+      });
+    });
+  }, [
+    mediaItems.length,
+    totalDuration,
+    pausePreviewBeforeEdit,
+    renderFrame,
+    setProjectPosterManual,
+    aspectRatio,
+    showToast,
+  ]);
+
+  // --- プロジェクトポスターを自動（タイムライン先頭+0.2s 付近）へ戻す ---
+  const handleResetProjectPosterToAuto = useCallback(() => {
+    if (mediaItems.length === 0) {
+      autoProjectPosterContentKeyRef.current = buildAutoProjectPosterContentKey(
+        [],
+        0,
+        aspectRatio,
+      );
+      resetProjectPosterToAuto(0, null, aspectRatio);
+      return;
+    }
+    pausePreviewBeforeEdit('reset-project-poster-to-auto');
+    const captureGeneration = ++projectPosterCaptureGenerationRef.current;
+    // 手動画像は操作直後に破棄する。自動位置の画像は書き出し用として非同期で再取得する。
+    resetProjectPosterToAuto(totalDuration, null, aspectRatio);
+    // 自動追従 effect と同じキーにして、直後の二重キャプチャを避ける
+    autoProjectPosterContentKeyRef.current = buildAutoProjectPosterContentKey(
+      mediaItems,
+      totalDuration,
+      aspectRatio,
+    );
+    showToast('サムネイルを自動設定（先頭付近）に戻しました。', 3000);
+    // 表示位置は先頭付近のままだが、キャプチャは先頭強制黒クリア帯の外で撮る
+    const autoTime = resolveAutoProjectPosterCaptureTime(totalDuration);
+    currentTimeRef.current = autoTime;
+    setCurrentTime(autoTime);
+
+    // 自動位置へシークし、描画可能になってからキャプチャする。
+    // rAF 2 回だけではシークが完了せず黒を掴むため、明示的に待つ。
+    void (async () => {
+      const isStale = () =>
+        projectPosterCaptureGenerationRef.current !== captureGeneration;
+
+      const delay = (ms: number) => new Promise<void>((r) => { window.setTimeout(r, ms); });
+      const nextFrame = () => new Promise<void>((r) => { requestAnimationFrame(() => r()); });
+
+      renderFrame(autoTime, false);
+
+      const deadline = Date.now() + AUTO_POSTER_MEDIA_SETTLE_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        if (isStale()) return;
+        const element = resolveActivePosterMediaElement(autoTime);
+        if (!element || isPosterMediaElementDrawable(element)) break;
+        await delay(AUTO_POSTER_MEDIA_SETTLE_POLL_MS);
+      }
+
+      for (let attempt = 0; attempt < AUTO_POSTER_CAPTURE_MAX_ATTEMPTS; attempt++) {
+        if (isStale()) return;
+        renderFrame(autoTime, false);
+        await nextFrame();
+        await nextFrame();
+        if (isStale()) return;
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        if (!isCanvasEffectivelyBlank(canvas)) {
+          setProjectPosterDataUrl(createPosterDataUrlFromCanvas(canvas), aspectRatio);
+          return;
+        }
+        await delay(AUTO_POSTER_CAPTURE_RETRY_DELAY_MS);
+      }
+
+      if (isStale()) return;
+      logWarn('MEDIA', '自動設定へ戻す際のキャプチャが黒フレームのため画像を設定しない', {
+        autoTime,
+        totalDuration,
+      });
+    })();
+  }, [
+    mediaItems,
+    totalDuration,
+    pausePreviewBeforeEdit,
+    setCurrentTime,
+    renderFrame,
+    resetProjectPosterToAuto,
+    setProjectPosterDataUrl,
+    aspectRatio,
+    showToast,
+    resolveActivePosterMediaElement,
+    isPosterMediaElementDrawable,
+    logWarn,
+  ]);
+
+  // --- 動画形式（横/縦）変更時のプロジェクトポスター整合 ---
+  const handleAspectRatioChange = useCallback((nextAspectRatio: AspectRatio) => {
+    if (nextAspectRatio === aspectRatio) return;
+
+    pausePreviewBeforeEdit('change-aspect-ratio');
+    const captureGeneration = ++projectPosterCaptureGenerationRef.current;
+    setAspectRatio(nextAspectRatio);
+    const resetManual = reconcileProjectPosterAspectRatio(nextAspectRatio, totalDuration);
+    const posterState = useMediaStore.getState();
+
+    if (resetManual) {
+      showToast(
+        '動画形式を変更したため、比率の合わない手動サムネイルを自動設定に戻しました。',
+        4000,
+      );
+    }
+
+    // 自動モードは新しい比率の先頭付近フレームを再取得する。
+    if (posterState.projectPosterMode !== 'auto' || mediaItems.length === 0) return;
+    const autoTime = posterState.projectPosterTimelineTime;
+    currentTimeRef.current = autoTime;
+    setCurrentTime(autoTime);
+
+    requestAnimationFrame(() => {
+      if (projectPosterCaptureGenerationRef.current !== captureGeneration) return;
+      // PreviewSection の再描画を待つだけでなく、同フレーム内でも確実に新寸法へ揃える。
+      const canvas = canvasRef.current;
+      const canvasState = useCanvasStore.getState();
+      if (canvas) {
+        if (canvas.width !== canvasState.width) canvas.width = canvasState.width;
+        if (canvas.height !== canvasState.height) canvas.height = canvasState.height;
+      }
+      renderFrame(autoTime, false);
+      requestAnimationFrame(() => {
+        if (projectPosterCaptureGenerationRef.current !== captureGeneration) return;
+        const updatedCanvas = canvasRef.current;
+        const dataUrl = updatedCanvas ? createPosterDataUrlFromCanvas(updatedCanvas) : null;
+        setProjectPosterDataUrl(dataUrl, nextAspectRatio);
+      });
+    });
+  }, [
+    aspectRatio,
+    mediaItems.length,
+    pausePreviewBeforeEdit,
+    reconcileProjectPosterAspectRatio,
+    renderFrame,
+    setAspectRatio,
+    setCurrentTime,
+    setProjectPosterDataUrl,
+    showToast,
+    totalDuration,
+  ]);
 
   // --- 画像表示時間更新ハンドラ ---
   // 目的: 画像クリップの表示時間を変更
@@ -1442,9 +2399,23 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     updatePosition(id, axis, val);
   }, [pausePreviewBeforeEdit, updatePosition]);
 
+  // --- 回転更新ハンドラ ---
+  // 目的: メディアを 90 度単位で時計回りに回転（0→90→180→270→0）
+  const handleRotateMedia = useCallback((id: string) => {
+    pausePreviewBeforeEdit('rotate-media');
+    rotateClip(id);
+  }, [pausePreviewBeforeEdit, rotateClip]);
+
+  // --- ぼかし更新ハンドラ ---
+  // 目的: 動画・画像カードごとのぼかし強度を変更
+  const handleUpdateMediaBlur = useCallback((id: string, value: number) => {
+    pausePreviewBeforeEdit('update-media-blur');
+    updateBlur(id, value);
+  }, [pausePreviewBeforeEdit, updateBlur]);
+
   // --- 設定リセットハンドラ ---
-  // 目的: スケールまたは位置を初期値にリセット
-  const handleResetMediaSetting = useCallback((id: string, type: 'scale' | 'x' | 'y') => {
+  // 目的: スケール・位置・回転・ぼかしを初期値にリセット
+  const handleResetMediaSetting = useCallback((id: string, type: 'scale' | 'x' | 'y' | 'rotation' | 'blur') => {
     pausePreviewBeforeEdit('reset-media-transform');
     resetTransform(id, type);
   }, [pausePreviewBeforeEdit, resetTransform]);
@@ -1550,6 +2521,66 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     };
   }, [pausePreviewBeforeEdit, setBgm, clearExport, showToast]);
 
+  // --- BGM クリップ追加ハンドラ（複数BGM・standard フレーバー限定） ---
+  // 目的: 複数の BGM ファイルを読み込み、動画の長さへ自動フィットさせてクリップとして追加
+  const handleAddBgmClips = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+
+    e.target.value = '';
+    pausePreviewBeforeEdit('add-bgm-clip');
+    clearExport();
+
+    const loadBgmMeta = (file: File): Promise<{ file: File; url: string; duration: number }> =>
+      new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const audio = new Audio(url);
+        let settled = false;
+        // メタデータ読み込みハング時に blob URL を残さないためのタイムアウト保険
+        const timeoutId = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          audio.onloadedmetadata = null;
+          audio.onerror = null;
+          URL.revokeObjectURL(url);
+          reject(new Error(`音声メタデータ読み込みタイムアウト: ${file.name}`));
+        }, 15000);
+
+        audio.onloadedmetadata = () => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timeoutId);
+          const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
+          resolve({ file, url, duration });
+        };
+
+        audio.onerror = () => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timeoutId);
+          URL.revokeObjectURL(url);
+          reject(new Error(`音声メタデータ読み込み失敗: ${file.name}`));
+        };
+      });
+
+    void (async () => {
+      let failedCount = 0;
+
+      for (const file of files) {
+        try {
+          const { url, duration } = await loadBgmMeta(file);
+          addBgmClip({ file, url, duration }, totalDurationRef.current);
+        } catch {
+          failedCount += 1;
+        }
+      }
+
+      if (failedCount > 0) {
+        showToast(`BGM ${failedCount}件の読み込みに失敗しました`);
+      }
+    })();
+  }, [pausePreviewBeforeEdit, clearExport, addBgmClip, showToast]);
+
   // --- ナレーションアップロードハンドラ ---
   // 目的: ナレーションファイルを読み込みストアに設定
   const handleNarrationUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1621,68 +2652,80 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
 
   // --- BGM/ナレーション開始位置更新ハンドラ ---
   // 目的: オーディオトラックの再生開始位置（ファイル内の位置）を変更
+  // ドラッグ中に連続発火するスライダーなので一時停止しない（withoutPreviewPause の説明を参照）。
+  // 再生位置の追従は renderFrame 側が毎フレーム trackTime を再計算して吸収する。
   const handleUpdateBgmStart = useCallback((val: string) => {
     const numVal = parseFloat(val);
     if (isNaN(numVal)) return;
-    pausePreviewBeforeEdit('update-bgm-start-point');
+    clearGeneratedExport('edit:update-bgm-start-point');
     updateBgmStartPoint(numVal);
-  }, [pausePreviewBeforeEdit, updateBgmStartPoint]);
+  }, [clearGeneratedExport, updateBgmStartPoint]);
 
   // --- BGM/ナレーション遅延更新ハンドラ ---
   // 目的: オーディオトラックの開始遅延（動画開始からの秒数）を変更
+  // 同上。再生を止めずに「どのタイミングで鳴り始めるか」を聴きながら合わせられる。
   const handleUpdateBgmDelay = useCallback((val: string) => {
     const numVal = parseFloat(val);
     if (isNaN(numVal)) return;
-    pausePreviewBeforeEdit('update-bgm-delay');
+    clearGeneratedExport('edit:update-bgm-delay');
     updateBgmDelay(numVal);
-  }, [pausePreviewBeforeEdit, updateBgmDelay]);
+  }, [clearGeneratedExport, updateBgmDelay]);
 
   // --- BGM/ナレーション音量更新ハンドラ ---
   // 目的: オーディオトラックの音量を変更
+  // 音量はドラッグ中に連続発火するため一時停止しない（withoutPreviewPause の説明を参照）
   const handleUpdateBgmVolume = useCallback((val: string) => {
     const numVal = parseFloat(val);
     if (isNaN(numVal)) return;
-    pausePreviewBeforeEdit('update-bgm-volume');
+    clearGeneratedExport('edit:update-bgm-volume');
     updateBgmVolume(numVal);
-  }, [pausePreviewBeforeEdit, updateBgmVolume]);
+  }, [clearGeneratedExport, updateBgmVolume]);
 
+  // 開始位置はドラッグ中に連続発火するため一時停止しない（withoutPreviewPause の説明を参照）
   const handleUpdateNarrationStart = useCallback((id: string, val: string) => {
     const numVal = parseFloat(val);
     if (isNaN(numVal)) return;
-    pausePreviewBeforeEdit('update-narration-start-time');
+    clearGeneratedExport('edit:update-narration-start-time');
     updateNarrationStartTime(id, numVal);
-  }, [pausePreviewBeforeEdit, updateNarrationStartTime]);
+  }, [clearGeneratedExport, updateNarrationStartTime]);
 
   const handleSetNarrationStartToCurrent = useCallback((id: string) => {
     pausePreviewBeforeEdit('set-narration-start-to-current');
     updateNarrationStartTime(id, currentTimeRef.current);
   }, [pausePreviewBeforeEdit, updateNarrationStartTime]);
 
+  const handleSetNarrationEndToCurrent = useCallback((id: string) => {
+    pausePreviewBeforeEdit('set-narration-end-to-current');
+    setNarrationEndTime(id, currentTimeRef.current);
+  }, [pausePreviewBeforeEdit, setNarrationEndTime]);
+
+  // 音量はドラッグ中に連続発火するため一時停止しない（withoutPreviewPause の説明を参照）
   const handleUpdateNarrationVolume = useCallback((id: string, val: string) => {
     const numVal = parseFloat(val);
     if (isNaN(numVal)) return;
-    pausePreviewBeforeEdit('update-narration-volume');
+    clearGeneratedExport('edit:update-narration-volume');
     updateNarrationVolume(id, numVal);
-  }, [pausePreviewBeforeEdit, updateNarrationVolume]);
+  }, [clearGeneratedExport, updateNarrationVolume]);
 
   const handleToggleNarrationMute = useCallback((id: string) => {
     pausePreviewBeforeEdit('toggle-narration-mute');
     toggleNarrationMute(id);
   }, [pausePreviewBeforeEdit, toggleNarrationMute]);
 
+  // トリムはドラッグ中に連続発火するため一時停止しない（withoutPreviewPause の説明を参照）
   const handleUpdateNarrationTrimStart = useCallback((id: string, val: string) => {
     const numVal = parseFloat(val);
     if (isNaN(numVal)) return;
-    pausePreviewBeforeEdit('update-narration-trim-start');
+    clearGeneratedExport('edit:update-narration-trim-start');
     updateNarrationTrim(id, 'start', numVal);
-  }, [pausePreviewBeforeEdit, updateNarrationTrim]);
+  }, [clearGeneratedExport, updateNarrationTrim]);
 
   const handleUpdateNarrationTrimEnd = useCallback((id: string, val: string) => {
     const numVal = parseFloat(val);
     if (isNaN(numVal)) return;
-    pausePreviewBeforeEdit('update-narration-trim-end');
+    clearGeneratedExport('edit:update-narration-trim-end');
     updateNarrationTrim(id, 'end', numVal);
-  }, [pausePreviewBeforeEdit, updateNarrationTrim]);
+  }, [clearGeneratedExport, updateNarrationTrim]);
 
   const handleSaveNarration = useCallback(async (id: string) => {
     const clip = narrations.find((item) => item.id === id);
@@ -1744,8 +2787,10 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     setAiScript('');
     setAiPrompt('');
     setAiScriptLength('medium');
+    setAiVoiceStyle('');
+    setAiNarrationScene('');
     openAiModal();
-  }, [offlineMode, openAiModal, pausePreviewBeforeEdit, setAiPrompt, setAiScript]);
+  }, [offlineMode, openAiModal, pausePreviewBeforeEdit, setAiNarrationScene, setAiPrompt, setAiScript, setAiVoiceStyle]);
 
   const handleEditAiNarration = useCallback((id: string) => {
     if (offlineMode) return;
@@ -1761,8 +2806,9 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     setAiScriptLength(inferredLength);
     setAiVoice(target.aiVoice ?? 'Aoede');
     setAiVoiceStyle(target.aiVoiceStyle ?? '');
+    setAiNarrationScene(target.aiNarrationScene ?? '');
     openAiModal();
-  }, [narrations, offlineMode, openAiModal, pausePreviewBeforeEdit, setAiPrompt, setAiScript, setAiVoice, setAiVoiceStyle]);
+  }, [narrations, offlineMode, openAiModal, pausePreviewBeforeEdit, setAiNarrationScene, setAiPrompt, setAiScript, setAiVoice, setAiVoiceStyle]);
 
   const handleOpenSettingsModal = useCallback(() => {
     pausePreviewBeforeHeaderModal();
@@ -1780,14 +2826,24 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
   }, [pausePreviewBeforeHeaderModal]);
 
   // --- 全クリア処理 ---
-  // 目的: 全てのメディア・オーディオ・キャプションを削除し初期状態に戻す
+  // 目的: 全てのメディア・オーディオ・キャプション・ウォーターマークを削除し初期状態に戻す
   const handleClearAll = useCallback(() => {
-    if (mediaItems.length === 0 && !bgm && narrations.length === 0) return;
+    if (
+      mediaItems.length === 0
+      && !bgm
+      && bgmClips.length === 0
+      && narrations.length === 0
+      && captions.length === 0
+      && !watermarkOverlay.file
+    ) return;
 
     // 確認ダイアログを表示
-    const confirmed = window.confirm('すべてのメディア、BGM、ナレーションをクリアします。よろしいですか？');
+    const confirmed = window.confirm(
+      'すべてのメディア、ウォーターマーク、BGM、ナレーション、キャプションをクリアします。よろしいですか？',
+    );
     if (!confirmed) return;
 
+    projectPosterCaptureGenerationRef.current += 1;
     stopAll();
     pause();
     setProcessing(false);
@@ -1818,8 +2874,10 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
 
     // Zustand stores clear
     clearAllMedia();
+    reconcileProjectPosterAspectRatio(aspectRatio, 0);
     clearAllAudio();
     resetCaptions();
+    resetWatermark();
     resetUI();
     setReloadKey(0);
 
@@ -1831,7 +2889,22 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
         ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
       }
     }
-  }, [mediaItems, bgm, narrations, stopAll, clearAllMedia, clearAllAudio, resetCaptions, resetUI]);
+  }, [
+    mediaItems,
+    bgm,
+    bgmClips,
+    narrations,
+    captions,
+    watermarkOverlay.file,
+    stopAll,
+    clearAllMedia,
+    reconcileProjectPosterAspectRatio,
+    aspectRatio,
+    clearAllAudio,
+    resetCaptions,
+    resetWatermark,
+    resetUI,
+  ]);
 
   const {
     handleSeekStart: handleLiveSeekStart,
@@ -2020,17 +3093,75 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     }
   }, [clearGeneratedExport, isPlaying, currentTime, totalDuration, stopAll, pause, startEngine]);
 
+  // --- 絶対時刻シーク ---
+  // 目的: 波形タップや無音区間ジャンプ（Issue #217）から、シークバーと同じ経路で
+  //       プレビュー位置を動かす。シークバー・波形・時刻表示がすべて同じ位置になる。
+  const handleSeekToTime = useCallback((time: number) => {
+    const target = Math.max(0, Math.min(totalDurationRef.current, time));
+    handleSeekStart();
+    handleSeekChange({ target: { value: String(target) } } as React.ChangeEvent<HTMLInputElement>);
+    handleSeekEnd();
+  }, [handleSeekChange, handleSeekEnd, handleSeekStart]);
+
+  // --- タイミング打ち用の相対シーク ---
+  // 目的: タイミング打ちバーの「-1s / +1s」からシークバーと同じ経路でプレビュー位置を動かす
+  const handleStampSeekBy = useCallback((deltaSec: number) => {
+    handleSeekToTime(currentTimeRef.current + deltaSec);
+  }, [handleSeekToTime]);
+
+  // --- 無音区間ナビゲーション（Issue #217） ---
+  // プレビューの波形とキャプションのタイミング打ちバーが同じ検出結果を使うよう、
+  // 波形フックはここで 1 度だけ呼び、結果を両方へ配る。
+  const supportsTimelineWaveform = !platformCapabilities.isIosSafari;
+  const timelineWaveform = useTimelineWaveform(
+    pipelineNarrations,
+    mediaItems,
+    totalDuration,
+    supportsTimelineWaveform && mediaItems.length > 0,
+  );
+
+  // 移動先には無音区間の開始・終了に加えて動画の先頭（0秒）・末尾も含まれる。
+  // タイミング打ちの「読みやすい位置へ調整」ON 時は comfortable モードで余白付き位置へ飛ぶ。
+  const handleSeekToSilenceBoundary = useCallback((
+    direction: 'next' | 'prev',
+    options?: { comfortAdjust?: boolean },
+  ) => {
+    const adjustMode = options?.comfortAdjust ? 'comfortable' : 'exact';
+    const target = findAdjacentSilenceBoundary(
+      timelineWaveform.silences,
+      currentTimeRef.current,
+      direction,
+      totalDurationRef.current,
+      0.05,
+      adjustMode,
+    );
+    if (target === null) return;
+    handleSeekToTime(target);
+  }, [handleSeekToTime, timelineWaveform.silences]);
+
+  // ボタンの活性判定（exact 基準）。タイミング打ち側は comfort 時に CaptionSection 内でも再評価する。
+  const hasPrevSilenceBoundary =
+    findAdjacentSilenceBoundary(timelineWaveform.silences, currentTime, 'prev', totalDuration) !== null;
+  const hasNextSilenceBoundary =
+    findAdjacentSilenceBoundary(timelineWaveform.silences, currentTime, 'next', totalDuration) !== null;
+
   // --- 停止ハンドラ ---
   // 目的: 再生を停止し、時刻を0にリセット（リソースのリロードは行わない）
   // 改善: 以前はhandleReloadResourcesを呼んでいたが、DOM破棄により動画切り替え時にクラッシュするため
   //       安全な停止・巻き戻し処理に変更
   const handleStop = useCallback(() => {
     // export 中の停止は「プレビューを 0 秒へ戻す」ではなく、中断要求と UI 復旧を優先する。
-    // 実際の停止/cleanup は export 側の abort 経路でも継続されるため、ここでは state を先に戻して表示を止める。
+    // ただし共有 video を再生したまま残すと decoder が wedge し、次プレビューが壊れる（Issue #209）。
+    // abort に加えて stopAll で media を止め、preview 側の post-export リセット対象フラグ経路へ乗せる。
     if (isProcessing) {
       // 停止ボタン押下は user cancel 扱いだが、download 導線を消したいだけなので追加エラーは出さず状態だけ静かに復旧する。
       stopWebCodecsExport({ silent: true, reason: 'user' });
       clearExportUiState();
+      stopAll();
+      pause();
+      // export 中断後も共有 video の decoder wedge を避けるため remount（Issue #209）。
+      // startEngine 側でも needsRemount なら待つが、スクラブ前に DOM を先に直す。
+      void remountSharedPreviewMedia();
       return;
     }
 
@@ -2096,10 +3227,12 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     renderPausedPreviewFrameAtTimeRef.current(0);
   }, [
     clearGeneratedExport,
+    clearExportUiState,
     isProcessing,
     stopAll,
     stopWebCodecsExport,
     pause,
+    remountSharedPreviewMedia,
     setProcessing,
     setPreviewPlaying,
     setLoading,
@@ -2111,14 +3244,197 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     previewCacheVideoRef,
   ]);
 
+  // --- キャプション・ロゴ変更時のプレビュー再描画 ---
+  // キャプション／ウォーターマーク／エンドロールはプレビュー canvas へ焼き込まれるため、
+  // 削除・編集しても再描画が走らないと「消したはずの文字が残る」「調整が反映されない」。
+  // 停止中は自動で描き直す契機が無いので、ここで明示的に現在位置を描き直す。
+  // （同時に、ミニプレビューが使う「キャプション抜きスナップショット」も更新される）
+  //
+  // ウォーターマーク・エンドロールの各パラメータ（位置・倍率・透過度・回転・マスク・
+  // フェード・背景色など）もこの依存に含めること。含めないとスライダーを動かしても
+  // 画が変わらず、シークバーを触るまで反映されない。
+  useEffect(() => {
+    if (isPlayingRef.current || isProcessing) return;
+    const id = requestAnimationFrame(() => {
+      renderFrame(currentTimeRef.current, false);
+    });
+    return () => cancelAnimationFrame(id);
+  }, [
+    captions,
+    captionSettings,
+    videoTitle,
+    watermarkOverlay,
+    endrollOverlay,
+    isProcessing,
+    renderFrame,
+  ]);
+
+  // Issue #114: 書き出しオプション（セッション中のみ。プロジェクト保存対象外）
+  const [exportOutputOptions, setExportOutputOptions] = useState<ExportOutputOptions>(
+    () => ({ ...DEFAULT_EXPORT_OUTPUT_OPTIONS }),
+  );
+  const supportsCaptionLayerExport = appFlavor === 'standard';
+
+  useEffect(() => {
+    if (captions.length > 0 || exportUrl || isProcessing) return;
+    setExportOutputOptions((current) => (
+      current.contentMode === 'caption-layer'
+        ? { ...current, contentMode: 'composite' }
+        : current
+    ));
+  }, [captions.length, exportUrl, isProcessing]);
+
+  const downloadSubtitleFiles = useCallback(async () => {
+    if (captions.length === 0) {
+      showToast('書き出すキャプションがありません');
+      return;
+    }
+    const timestampMs = Date.now();
+    const formats = exportOutputOptions.subtitleFormats.length > 0
+      ? exportOutputOptions.subtitleFormats
+      : (['srt', 'vtt'] as const);
+    try {
+      for (const format of formats) {
+        const content = buildSubtitleFileContent(captions, format);
+        const blob = new Blob([content], { type: `${subtitleMimeType(format)};charset=utf-8` });
+        await saveBlobWithClientFileStrategy({
+          blob,
+          descriptor: {
+            filename: buildCaptionSubtitleFileName(format, timestampMs),
+            mimeType: subtitleMimeType(format),
+            description: format === 'srt' ? 'SubRip 字幕' : 'WebVTT 字幕',
+          },
+          supportsShowSaveFilePicker,
+        });
+      }
+      showToast('字幕ファイルを保存しました');
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        showToast('字幕の保存をキャンセルしました');
+        return;
+      }
+      setError('字幕ファイルの保存に失敗しました');
+    }
+  }, [
+    captions,
+    exportOutputOptions.subtitleFormats,
+    setError,
+    showToast,
+    supportsShowSaveFilePicker,
+  ]);
+
   // --- エクスポート開始ハンドラ ---
   // 目的: 動画ファイルとして書き出しを開始
+  // Issue #114: キャプションのみは startEngine を使わずオフライン encode 経路へ
   const handleExport = useCallback(() => {
     exportCompletedRef.current = false;
     exportFinalizingUiRef.current = false;
     exportFinalizeWarningShownRef.current = false;
+
+    const options = normalizeExportOutputOptions(exportOutputOptions);
+    if (
+      supportsCaptionLayerExport
+      && options.contentMode === 'caption-layer'
+    ) {
+      if (mediaItems.length === 0) {
+        showToast('書き出すタイムラインがありません');
+        return;
+      }
+      if (captions.length === 0) {
+        showToast('キャプションを1件以上追加してください');
+        return;
+      }
+      const hasCaptionContent =
+        (captionSettings.enabled && captions.length > 0)
+        || (videoTitle.enabled && videoTitle.text.trim().length > 0);
+      if (!hasCaptionContent) {
+        showToast('表示できるキャプションまたは動画タイトルがありません');
+        return;
+      }
+
+      // 再生中なら止めてからオフライン書き出しへ
+      if (isPlayingRef.current) {
+        stopAll();
+        pause();
+      }
+
+      setProcessing(true);
+      setExportPreparationStep(1);
+      clearExport();
+
+      const { exportWidth, exportHeight } = useCanvasStore.getState();
+      startWebCodecsExport(
+        canvasRef,
+        masterDestRef,
+        (url, ext) => {
+          setExportUrl(url);
+          setExportExt(ext as 'mp4' | 'webm');
+          setProcessing(false);
+          setLoading(false);
+          setExportPreparationStep(null);
+          exportCompletedRef.current = true;
+          showToast(
+            options.includeSubtitles && captions.length > 0
+              ? 'キャプション動画を作成しました。ダウンロード後に字幕ファイルも保存できます'
+              : 'キャプション動画を作成しました',
+          );
+        },
+        (message) => {
+          setProcessing(false);
+          setLoading(false);
+          setExportPreparationStep(null);
+          setError(message || 'キャプションのみ書き出しに失敗しました');
+        },
+        undefined,
+        {
+          output: options,
+          captionLayer: {
+            totalDurationSec: totalDurationRef.current,
+            captions,
+            captionSettings,
+            videoTitle,
+            exportWidth,
+            exportHeight,
+            onPreparationStepChange: (step) => {
+              setExportPreparationStep(step);
+            },
+            // UI の「書き出し中 %」とフェーズ表示は currentTime 進行に依存するため、
+            // オフライン encode の進捗をタイムライン相当へ反映する。
+            onProgress: (ratio) => {
+              const duration = totalDurationRef.current;
+              if (!(duration > 0) || !Number.isFinite(ratio)) return;
+              const t = Math.max(0, Math.min(duration, duration * ratio));
+              currentTimeRef.current = t;
+              setCurrentTime(t);
+            },
+          },
+        },
+      );
+      return;
+    }
+
     startEngine(0, true);
-  }, [startEngine]);
+  }, [
+    captionSettings,
+    captions,
+    clearExport,
+    exportOutputOptions,
+    mediaItems.length,
+    pause,
+    setCurrentTime,
+    setError,
+    setExportExt,
+    setExportPreparationStep,
+    setExportUrl,
+    setLoading,
+    setProcessing,
+    showToast,
+    startEngine,
+    startWebCodecsExport,
+    stopAll,
+    supportsCaptionLayerExport,
+    videoTitle,
+  ]);
 
   const handleExportFinalizeTimeout = useCallback(() => {
     if (!isProcessing || exportUrl || exportCompletedRef.current) return;
@@ -2142,9 +3458,17 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     if (!exportUrl) return;
 
     const ext = exportExt || 'mp4';
-    const filename = `turtle_video_${Date.now()}.${ext}`;
-    const mimeType = ext === 'webm' ? 'video/webm' : 'video/mp4';
-    const fileDescription = ext === 'webm' ? 'WebM 動画' : 'MP4 動画';
+    const isCaptionLayer = exportOutputOptions.contentMode === 'caption-layer';
+    const layerFormat = exportOutputOptions.captionLayerFormat;
+    const filename = isCaptionLayer
+      ? buildCaptionLayerVideoFileName(layerFormat)
+      : `turtle_video_${Date.now()}.${ext}`;
+    const mimeType = isCaptionLayer
+      ? resolveCaptionLayerFormatDescriptor(layerFormat).mimeType
+      : (ext === 'webm' ? 'video/webm' : 'video/mp4');
+    const fileDescription = isCaptionLayer
+      ? resolveCaptionLayerFormatDescriptor(layerFormat).label
+      : (ext === 'webm' ? 'WebM 動画' : 'MP4 動画');
     try {
       const result = await saveObjectUrlWithClientFileStrategy({
         sourceUrl: exportUrl,
@@ -2155,6 +3479,18 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
         },
         supportsShowSaveFilePicker,
       });
+
+      if (
+        isCaptionLayer
+        && exportOutputOptions.includeSubtitles
+        && captions.length > 0
+      ) {
+        try {
+          await downloadSubtitleFiles();
+        } catch {
+          // 動画は成功しているので字幕失敗は downloadSubtitleFiles 内で通知
+        }
+      }
 
       if (result.strategy === 'file-picker') {
         window.alert('ダウンロードが完了しました。');
@@ -2170,7 +3506,18 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
       }
       setError('ダウンロードに失敗しました');
     }
-  }, [exportUrl, exportExt, setError, showToast, supportsShowSaveFilePicker]);
+  }, [
+    captions.length,
+    downloadSubtitleFiles,
+    exportExt,
+    exportOutputOptions.captionLayerFormat,
+    exportOutputOptions.contentMode,
+    exportOutputOptions.includeSubtitles,
+    exportUrl,
+    setError,
+    showToast,
+    supportsShowSaveFilePicker,
+  ]);
 
   // --- 時刻フォーマットヘルパー ---
   // 目的: 秒数を「分:秒」形式の文字列に変換
@@ -2204,10 +3551,46 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
       return;
     }
 
-    // シークで終端へ移動した直後などは、video のデコード済みフレームが目標時刻に
-    // 追いつく前に描画されることがあり、保存画像が画面より 1 フレーム前になる。
-    // 進行中のシーク完了と再描画を待ってから読み取り、画面の確定フレームと一致させる。
-    // （通常再生で終端に来た場合は seeking 中の要素が無いためほぼ素通り＝従来挙動）
+    // 【重要】キャプチャは「シークバーの現在位置のフレーム」を確実に保存する。
+    //
+    // プレビュー再生中は video 要素を native 再生させたまま drawImage しているだけなので、
+    // canvas に載るのは「その瞬間デコーダが持っていたフレーム」で、シークバーの位置とは
+    // 数十 ms ずれ得る。特に終端まで再生し切った直後は
+    //   - finalizePreviewAtTimelineEnd が currentTime を総尺へスナップする
+    //   - 一方で終端判定は総尺 -30ms で先に発火し、video は最終フレーム手前で止まる
+    // が重なり、「画面は終端なのに保存画像は 1 フレーム前」になっていた。
+    //
+    // 対策: 読み取り前に必ず
+    //   1. 対象クリップと、その時刻に対応する元動画のソース時刻を解決する
+    //   2. video を明示的にそのソース時刻へシークし、デコード完了（seeked）まで待つ
+    //   3. 確定した時刻で再描画してから canvas を読む
+    // という順序を踏む。終端でも途中停止でも同じ経路で一致する。
+    const captureTarget = resolveCaptureFrameTarget(
+      mediaItems,
+      currentTimeRef.current,
+      totalDurationRef.current,
+    );
+
+    if (captureTarget.videoId !== null && captureTarget.videoSourceTime !== null) {
+      const targetVideo = mediaElementsRef.current[captureTarget.videoId];
+      if (targetVideo instanceof HTMLVideoElement) {
+        try {
+          // 再生直後は paused でもデコーダが先へ進んでいることがあるため、
+          // 目標時刻へ十分近い場合を除いて必ず明示シークする。
+          if (Math.abs(targetVideo.currentTime - captureTarget.videoSourceTime) > 1 / 240) {
+            targetVideo.currentTime = captureTarget.videoSourceTime;
+          }
+        } catch {
+          /* シーク不能なら下の待ちとタイムアウトで従来動作へ落ちる */
+        }
+        await waitForVideoFrameAtTime(targetVideo, captureTarget.videoSourceTime);
+      }
+    }
+
+    // 確定したソースフレームで canvas を描き直す（キャプション等の合成も同時刻で揃う）。
+    renderPausedPreviewFrameAtTimeRef.current(captureTarget.renderTime);
+
+    // 再描画（および内部で発生し得る追いシーク）が canvas へ反映されるのを待つ。
     await waitForPreviewFrameSettled(mediaElementsRef.current);
 
     const timestamp = formatTime(currentTimeRef.current).replace(':', 'm') + 's';
@@ -2219,7 +3602,7 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
     } else {
       showToast('キャプチャに失敗しました');
     }
-  }, [mediaItems.length, isProcessing, stopAll, pause, showToast, formatTime]);
+  }, [mediaItems, isProcessing, stopAll, pause, showToast, formatTime]);
 
   const openSectionHelp = useCallback((section: SectionHelpKey) => {
     setActiveHelpSection(section);
@@ -2250,7 +3633,7 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
         key={reloadKey}
         mediaItems={mediaItems}
         bgm={bgm}
-        narrations={narrations}
+        narrations={pipelineNarrations}
         onElementLoaded={handleMediaElementLoaded}
         onRefAssign={handleMediaRefAssign}
         onSeeked={handleSeeked}
@@ -2263,6 +3646,38 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
         crossOrigin="anonymous"
         style={hiddenPreviewCacheStyle}
       />
+      {watermarkOverlay.url && (
+        <img
+          ref={watermarkImageRef}
+          src={watermarkOverlay.url}
+          alt=""
+          aria-hidden="true"
+          style={hiddenPreviewCacheStyle}
+          onLoad={() => {
+            if (!isPlayingRef.current) {
+              requestAnimationFrame(() => {
+                renderFrame(currentTimeRef.current, false);
+              });
+            }
+          }}
+        />
+      )}
+      {endrollOverlay.url && (
+        <img
+          ref={endrollImageRef}
+          src={endrollOverlay.url}
+          alt=""
+          aria-hidden="true"
+          style={hiddenPreviewCacheStyle}
+          onLoad={() => {
+            if (!isPlayingRef.current) {
+              requestAnimationFrame(() => {
+                renderFrame(currentTimeRef.current, false);
+              });
+            }
+          }}
+        />
+      )}
 
       {/* AI Modal */}
       <AiModal
@@ -2273,6 +3688,7 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
         aiScriptLength={aiScriptLength}
         aiVoice={aiVoice}
         aiVoiceStyle={aiVoiceStyle}
+        aiNarrationScene={aiNarrationScene}
         isAiLoading={isAiLoading}
         voiceOptions={VOICE_OPTIONS}
         onPromptChange={setAiPrompt}
@@ -2280,6 +3696,7 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
         onScriptLengthChange={setAiScriptLength}
         onVoiceChange={setAiVoice}
         onVoiceStyleChange={setAiVoiceStyle}
+        onNarrationSceneChange={setAiNarrationScene}
         onGenerateScript={generateScript}
         onGenerateSpeech={generateSpeech}
       />
@@ -2295,7 +3712,10 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
       <SaveLoadModal
         isOpen={showProjectManager}
         onClose={() => setShowProjectManager(false)}
-        onBeforeLoadProject={() => pausePreviewBeforeEdit('load-project')}
+        onBeforeLoadProject={() => {
+          projectPosterCaptureGenerationRef.current += 1;
+          pausePreviewBeforeEdit('load-project');
+        }}
         appFlavor={appFlavor}
         onToast={(msg, type) => {
           if (type === 'error') {
@@ -2331,25 +3751,55 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
           <div className="space-y-6">
             {/* 1. CLIPS */}
             <ClipsSection
+              watermarkPanel={uiCapabilities.supportsWatermark ? (
+                <OverlaySection
+                  watermark={watermarkOverlay}
+                  endroll={endrollOverlay}
+                  totalDuration={totalDuration}
+                  clipsDuration={clipsDuration}
+                  currentTime={currentTime}
+                  canvasWidth={canvasWidth}
+                  canvasHeight={canvasHeight}
+                  hasNoBgm={!bgm && bgmClips.length === 0}
+                  onImageSelect={handleWatermarkImageSelect}
+                  onUpdate={withPreviewPause('update-watermark', updateWatermark)}
+                  onSetRange={withPreviewPause('set-watermark-range', setWatermarkRange)}
+                  onRemoveImage={withPreviewPause('remove-watermark-image', removeWatermarkImage)}
+                  onEndrollImageSelect={handleEndrollImageSelect}
+                  onEndrollUpdate={withPreviewPause('update-endroll', updateEndroll)}
+                  onEndrollRemoveImage={withPreviewPause('remove-endroll-image', removeEndrollImage)}
+                />
+              ) : undefined}
               mediaItems={mediaItems}
               mediaTimelineRanges={mediaTimelineRanges}
+              currentTime={currentTime}
               isClipsLocked={isClipsLocked}
               mediaElements={mediaElementsRef.current as Record<string, HTMLVideoElement | HTMLImageElement>}
               onToggleClipsLock={withPreviewPause('toggle-clips-lock', toggleClipsLock)}
               onMediaUpload={handleMediaUpload}
               onOpenMediaPicker={handleOpenMediaPicker}
               supportsShowOpenFilePicker={shouldUseMediaPicker}
+              onAspectRatioChange={handleAspectRatioChange}
               onMoveMedia={handleMoveMedia}
               onRemoveMedia={handleRemoveMedia}
               onToggleMediaLock={withPreviewPause('toggle-media-lock', toggleItemLock)}
               onToggleTransformPanel={withPreviewPause('toggle-transform-panel', handleToggleTransformPanel)}
               onUpdateVideoTrim={handleUpdateVideoTrim}
+              onSetVideoTrimFromCurrent={handleSetVideoTrimFromCurrent}
               onUpdateImageDuration={handleUpdateImageDuration}
               onUpdateMediaScale={handleUpdateMediaScale}
               onUpdateMediaPosition={handleUpdateMediaPosition}
+              onRotateMedia={handleRotateMedia}
+              onUpdateMediaBlur={handleUpdateMediaBlur}
               onResetMediaSetting={handleResetMediaSetting}
-              onUpdateMediaVolume={withPreviewPause('update-media-volume', updateVolume)}
+              onUpdateMediaVolume={withoutPreviewPause('update-media-volume', updateVolume)}
               onToggleMediaMute={withPreviewPause('toggle-media-mute', toggleMute)}
+              onUpdateVideoPlaybackSpeed={withPreviewPause('update-video-playback-speed', updateVideoPlaybackSpeed)}
+              onUpdateVideoShowSpeedBadge={withPreviewPause('update-video-show-speed-badge', updateVideoShowSpeedBadge)}
+              onUpdateVideoSpeedBadgeLabelStyle={withPreviewPause('update-video-speed-badge-label-style', updateVideoSpeedBadgeLabelStyle)}
+              onUpdateVideoSpeedBadgePosition={withPreviewPause('update-video-speed-badge-position', updateVideoSpeedBadgePosition)}
+              onApplyVideoSpeedBadgePreset={withPreviewPause('apply-video-speed-badge-preset', applyVideoSpeedBadgePreset)}
+              onSetAllVideosMuted={withPreviewPause('set-all-videos-muted', setAllVideosMuted)}
               onToggleMediaFadeIn={withPreviewPause('toggle-media-fade-in', toggleFadeIn)}
               onToggleMediaFadeOut={withPreviewPause('toggle-media-fade-out', toggleFadeOut)}
               onUpdateFadeInDuration={withPreviewPause('update-media-fade-in-duration', updateFadeInDuration)}
@@ -2370,10 +3820,15 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
               onUpdateVolume={handleUpdateBgmVolume}
               onToggleFadeIn={withPreviewPause('toggle-bgm-fade-in', toggleBgmFadeIn)}
               onToggleFadeOut={withPreviewPause('toggle-bgm-fade-out', toggleBgmFadeOut)}
-              onUpdateFadeInDuration={withPreviewPause('update-bgm-fade-in-duration', updateBgmFadeInDuration)}
-              onUpdateFadeOutDuration={withPreviewPause('update-bgm-fade-out-duration', updateBgmFadeOutDuration)}
+              onUpdateFadeInDuration={withoutPreviewPause('update-bgm-fade-in-duration', updateBgmFadeInDuration)}
+              onUpdateFadeOutDuration={withoutPreviewPause('update-bgm-fade-out-duration', updateBgmFadeOutDuration)}
               formatTime={formatTime}
               onOpenHelp={() => openSectionHelp('bgm')}
+              bgmClips={bgmClips}
+              currentTime={currentTime}
+              onAddBgmClips={handleAddBgmClips}
+              onBeforeBgmClipEdit={pausePreviewBeforeEdit}
+              onBeforeBgmClipContinuousEdit={clearGeneratedExportForContinuousEdit}
             />
 
             {/* 3. NARRATION SETTINGS */}
@@ -2381,6 +3836,7 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
               narrations={narrations}
               offlineMode={offlineMode}
               isNarrationLocked={isNarrationLocked}
+              isCaptionLocked={isCaptionLocked}
               totalDuration={totalDuration}
               currentTime={currentTime}
               onToggleNarrationLock={withPreviewPause('toggle-narration-lock', toggleNarrationLock)}
@@ -2390,8 +3846,11 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
               onRemoveNarration={withPreviewPause('remove-narration', removeNarration)}
               onMoveNarration={withPreviewPause('move-narration', moveNarration)}
               onSaveNarration={handleSaveNarration}
+              onAddCaptionsFromNarration={handleAddCaptionsFromNarration}
+              captionGeneratingNarrationId={captionGeneratingNarrationId}
               onUpdateStartTime={handleUpdateNarrationStart}
               onSetStartTimeToCurrent={handleSetNarrationStartToCurrent}
+              onSetEndTimeToCurrent={handleSetNarrationEndToCurrent}
               onUpdateVolume={handleUpdateNarrationVolume}
               onToggleMute={handleToggleNarrationMute}
               onUpdateTrimStart={handleUpdateNarrationTrimStart}
@@ -2407,21 +3866,64 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
               isLocked={isCaptionLocked}
               totalDuration={totalDuration}
               currentTime={currentTime}
+              // ミニプレビュー（一括設定・個別設定モーダル）の背景フレームの転写元。
+              // プレビュー欄まで往復せずにサイズ・位置を確認できるようにする。
+              previewCanvasRef={canvasRef}
+              captionFreeSnapshotRef={captionFreeSnapshotRef}
+              // 【Issue #216】エクスポート中は「現在位置に先頭を合わせる」の時刻表示を凍結する
+              isExporting={isProcessing}
               onToggleLock={withPreviewPause('toggle-caption-lock', toggleCaptionLock)}
               onAddCaption={withPreviewPause('add-caption', addCaption)}
               onUpdateCaption={withPreviewPause('update-caption', updateCaption)}
               onRemoveCaption={withPreviewPause('remove-caption', removeCaption)}
               onMoveCaption={withPreviewPause('move-caption', moveCaption)}
+              onClearAllCaptions={withPreviewPause('clear-all-captions', clearAllCaptions)}
               onSetEnabled={withPreviewPause('set-caption-enabled', setCaptionEnabled)}
               onSetFontSize={withPreviewPause('set-caption-font-size', setCaptionFontSize)}
               onSetFontStyle={withPreviewPause('set-caption-font-style', setCaptionFontStyle)}
+              onSetFontColor={withPreviewPause('set-caption-font-color', setCaptionFontColor)}
+              onSetStrokeColor={withPreviewPause('set-caption-stroke-color', setCaptionStrokeColor)}
+              onSetStrokeWidth={withPreviewPause('set-caption-stroke-width', setCaptionStrokeWidth)}
               onSetPosition={withPreviewPause('set-caption-position', setCaptionPosition)}
               onSetBlur={withPreviewPause('set-caption-blur', setCaptionBlur)}
+              onSetBackgroundEnabled={withPreviewPause(
+                'set-caption-background-enabled',
+                setCaptionBackgroundEnabled,
+              )}
+              onSetBackgroundColor={withPreviewPause(
+                'set-caption-background-color',
+                setCaptionBackgroundColor,
+              )}
+              onSetBackgroundOpacity={withPreviewPause(
+                'set-caption-background-opacity',
+                setCaptionBackgroundOpacity,
+              )}
+              onSetBackgroundRadius={withPreviewPause(
+                'set-caption-background-radius',
+                setCaptionBackgroundRadius,
+              )}
               onSetBulkFadeIn={withPreviewPause('set-caption-bulk-fade-in', setBulkFadeIn)}
               onSetBulkFadeOut={withPreviewPause('set-caption-bulk-fade-out', setBulkFadeOut)}
               onSetBulkFadeInDuration={withPreviewPause('set-caption-bulk-fade-in-duration', setBulkFadeInDuration)}
               onSetBulkFadeOutDuration={withPreviewPause('set-caption-bulk-fade-out-duration', setBulkFadeOutDuration)}
               onOpenHelp={() => openSectionHelp('caption')}
+              formatTime={formatTime}
+              onApplyCaptions={withPreviewPause('bulk-apply-captions', replaceCaptions)}
+              onShiftCaptions={withPreviewPause('shift-captions', shiftCaptions)}
+              isPlaying={isPlaying}
+              onTogglePlay={togglePlay}
+              onSeekBy={handleStampSeekBy}
+              onSeekToSilenceBoundary={handleSeekToSilenceBoundary}
+              hasPrevSilenceBoundary={hasPrevSilenceBoundary}
+              hasNextSilenceBoundary={hasNextSilenceBoundary}
+              silenceRegions={timelineWaveform.silences}
+              onUpdateCaptionLive={updateCaption}
+              onSetFontSizeCustom={withPreviewPause('set-caption-font-size-custom', setCaptionFontSizeCustom)}
+              onSetPositionCustom={withPreviewPause('set-caption-position-custom', setCaptionPositionCustom)}
+              videoTitle={videoTitle}
+              onUpdateVideoTitle={withPreviewPause('update-video-title', updateVideoTitle)}
+              onSetVideoTitleRange={withPreviewPause('set-video-title-range', setVideoTitleRange)}
+              onResetVideoTitle={withPreviewPause('reset-video-title', resetVideoTitle)}
             />
 
           </div>
@@ -2435,10 +3937,11 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
                 supportsShowSaveFilePicker={supportsShowSaveFilePicker}
                 mediaItems={mediaItems}
                 bgm={bgm}
-                narrations={narrations}
+                narrations={pipelineNarrations}
                 canvasRef={canvasRef}
                 currentTime={currentTime}
                 totalDuration={totalDuration}
+                clipsDuration={clipsDuration}
                 isPlaying={isPlaying}
                 isProcessing={isProcessing}
                 isLoading={isLoading}
@@ -2449,6 +3952,9 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
                 onSeekChange={handleSeekChange}
                 onSeekStart={handleSeekStart}
                 onSeekEnd={handleSeekEnd}
+                onSeekToTime={handleSeekToTime}
+                supportsTimelineWaveform={supportsTimelineWaveform}
+                timelineWaveform={timelineWaveform}
                 onTogglePlay={togglePlay}
                 onStop={handleStop}
                 onExport={handleExport}
@@ -2458,6 +3964,17 @@ const TurtleVideo: React.FC<TurtleVideoProps> = ({ appFlavor, previewRuntime, ex
                 onExportFinalizeTimeout={handleExportFinalizeTimeout}
                 onOpenHelp={() => openSectionHelp('preview')}
                 formatTime={formatTime}
+                projectPosterMode={projectPosterMode}
+                projectPosterTimelineTime={projectPosterTimelineTime}
+                projectPosterDataUrl={projectPosterDataUrl}
+                projectPosterAspectRatio={projectPosterAspectRatio}
+                onSetProjectPosterFromCurrent={handleSetProjectPosterFromCurrent}
+                onResetProjectPosterToAuto={handleResetProjectPosterToAuto}
+                exportOutputOptions={exportOutputOptions}
+                onExportOutputOptionsChange={setExportOutputOptions}
+                supportsCaptionLayerExport={supportsCaptionLayerExport}
+                onDownloadSubtitles={downloadSubtitleFiles}
+                hasCaptionsForSubtitleExport={captions.length > 0}
               />
             </div>
           </div>

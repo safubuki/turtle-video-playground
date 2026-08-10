@@ -8,6 +8,7 @@ import {
   shouldUseAndroidPreviewCache,
 } from '../flavors/standard/preview/androidPreviewCache';
 import { getPreviewPlatformPolicy } from '../flavors/standard/preview/previewPlatform';
+import { DEFAULT_VIDEO_TITLE_SETTINGS } from '../utils/videoTitle';
 
 function createVideoItem(id: string): MediaItem {
   return {
@@ -90,6 +91,10 @@ describe('android preview cache helpers', () => {
       strokeWidth: 2,
       position: 'bottom',
       blur: 0,
+      backgroundEnabled: false,
+      backgroundColor: '#000000',
+      backgroundOpacity: 0.45,
+      backgroundRadius: 16,
       bulkFadeIn: false,
       bulkFadeOut: false,
       bulkFadeInDuration: 1,
@@ -101,6 +106,10 @@ describe('android preview cache helpers', () => {
       createVideoItem('v1'),
       { ...createVideoItem('v2'), trimStart: 0.5 },
     ];
+    const blurChangedItems = [
+      createVideoItem('v1'),
+      { ...createVideoItem('v2'), blur: 12 },
+    ];
 
     const keyA = createAndroidPreviewCacheKey({
       mediaItems: baseItems,
@@ -108,6 +117,7 @@ describe('android preview cache helpers', () => {
       narrations,
       captions,
       captionSettings,
+      videoTitle: DEFAULT_VIDEO_TITLE_SETTINGS,
       canvasWidth: 1280,
       canvasHeight: 720,
       fps: 30,
@@ -118,6 +128,18 @@ describe('android preview cache helpers', () => {
       narrations,
       captions,
       captionSettings,
+      videoTitle: DEFAULT_VIDEO_TITLE_SETTINGS,
+      canvasWidth: 1280,
+      canvasHeight: 720,
+      fps: 30,
+    });
+    const keyC = createAndroidPreviewCacheKey({
+      mediaItems: blurChangedItems,
+      bgm,
+      narrations,
+      captions,
+      captionSettings,
+      videoTitle: DEFAULT_VIDEO_TITLE_SETTINGS,
       canvasWidth: 1280,
       canvasHeight: 720,
       fps: 30,
@@ -125,6 +147,55 @@ describe('android preview cache helpers', () => {
 
     expect(countVideoItems(baseItems)).toBe(2);
     expect(keyA).not.toBe(keyB);
+    expect(keyA).not.toBe(keyC);
+  });
+
+  it('キャプションの個別縁・色・ぼかし変更で cache key が変わる', () => {
+    const caption: Caption = {
+      id: 'caption-1',
+      text: '本文',
+      startTime: 0,
+      endTime: 2,
+      fadeIn: false,
+      fadeOut: false,
+      fadeInDuration: 0.5,
+      fadeOutDuration: 0.5,
+    };
+    const captionSettings: CaptionSettings = {
+      enabled: true,
+      fontSize: 'medium',
+      fontStyle: 'gothic',
+      fontColor: '#FFFFFF',
+      strokeColor: '#000000',
+      strokeWidth: 2,
+      position: 'bottom',
+      blur: 0,
+      backgroundEnabled: false,
+      backgroundColor: '#000000',
+      backgroundOpacity: 0.45,
+      backgroundRadius: 16,
+      bulkFadeIn: false,
+      bulkFadeOut: false,
+      bulkFadeInDuration: 0.5,
+      bulkFadeOutDuration: 0.5,
+    };
+    const createKey = (captions: Caption[]) => createAndroidPreviewCacheKey({
+      mediaItems: [createVideoItem('v1')],
+      bgm: null,
+      narrations: [],
+      captions,
+      captionSettings,
+      videoTitle: DEFAULT_VIDEO_TITLE_SETTINGS,
+      canvasWidth: 1280,
+      canvasHeight: 720,
+      fps: 30,
+    });
+    const baseKey = createKey([caption]);
+
+    expect(createKey([{ ...caption, overrideFontColor: '#123456' }])).not.toBe(baseKey);
+    expect(createKey([{ ...caption, overrideStrokeColor: '#ABCDEF' }])).not.toBe(baseKey);
+    expect(createKey([{ ...caption, overrideStrokeWidth: 6.5 }])).not.toBe(baseKey);
+    expect(createKey([{ ...caption, overrideBlur: 2.5 }])).not.toBe(baseKey);
   });
 
   it('Android standard preview policy は live fallback の sync threshold を厳しめにする', () => {

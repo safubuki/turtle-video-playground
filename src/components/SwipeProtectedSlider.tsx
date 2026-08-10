@@ -1,6 +1,8 @@
 /**
  * @file SwipeProtectedSlider.tsx
  * @author Turtle Village
+ * @copyright Copyright (C) 2026 safubuki (Turtle Village)
+ * @license GPL-3.0-or-later
  * @description スワイプ操作による誤動作を防止するためのカスタムスライダーコンポーネント。垂直方向のスクロールと水平方向のシーク操作を区別する。
  */
 import React, { useCallback } from 'react';
@@ -14,6 +16,7 @@ interface SwipeProtectedSliderProps {
   onChange: (value: number) => void;
   disabled?: boolean;
   className?: string;
+  ariaLabel?: string;
 }
 
 /**
@@ -31,6 +34,7 @@ export const SwipeProtectedSlider: React.FC<SwipeProtectedSliderProps> = ({
   onChange,
   disabled = false,
   className = '',
+  ariaLabel,
 }) => {
   const handleRestore = useCallback(
     (restoredValue: number) => {
@@ -67,6 +71,7 @@ export const SwipeProtectedSlider: React.FC<SwipeProtectedSliderProps> = ({
       onTouchMove={onTouchMove}
       onTouchEnd={onTouchEnd}
       disabled={disabled}
+      aria-label={ariaLabel}
       className={className}
     />
   );

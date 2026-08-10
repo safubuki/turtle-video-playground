@@ -1,12 +1,24 @@
 /**
  * @file projectStore.ts
  * @author Turtle Village
+ * @copyright Copyright (C) 2026 safubuki (Turtle Village)
+ * @license GPL-3.0-or-later
  * @description Project save/load store
  */
 
 import { create } from 'zustand';
 import { devtools } from 'zustand/middleware';
-import type { MediaItem, AudioTrack, Caption, CaptionSettings, NarrationClip } from '../types';
+import type {
+  MediaItem,
+  AudioTrack,
+  BgmClip,
+  Caption,
+  CaptionSettings,
+  NarrationClip,
+  VideoTitleSettings,
+  WatermarkOverlay,
+  EndrollOverlay,
+} from '../types';
 import {
   getProjectPersistenceAdapter,
   type ProjectData,
@@ -15,6 +27,8 @@ import {
   type SerializedAudioTrack,
   type SerializedCaption,
   type SerializedNarrationClip,
+  type SerializedWatermarkOverlay,
+  type SerializedEndrollOverlay,
 } from './projectPersistence';
 import type {
   ProjectLaunchContext,
@@ -22,9 +36,25 @@ import type {
   ProjectPersistenceMode,
 } from './projectPersistenceHealth';
 import { useLogStore } from './logStore';
+import { useAudioStore } from './audioStore';
 import { createDiagnosticId } from '../utils/diagnostics';
 import versionData from '../../version.json';
 import { useUIStore } from './uiStore';
+import { useCanvasStore, type AspectRatio } from './canvasStore';
+import { useMediaStore } from './mediaStore';
+import { useCaptionStore } from './captionStore';
+import { useOverlayStore } from './overlayStore';
+import { normalizeMediaBlur, normalizeRotation } from '../utils/canvas';
+import { normalizeVideoTitleSettings } from '../utils/videoTitle';
+import { normalizeWatermarkOverlay } from '../utils/watermarkOverlay';
+import { normalizeEndrollOverlay } from '../utils/endrollOverlay';
+import {
+  computeVideoTimelineDurationFromTrim,
+  DEFAULT_SPEED_BADGE_LABEL_STYLE,
+  normalizeSpeedBadgeLabelStyle,
+  normalizeSpeedBadgePosition,
+  normalizeVideoPlaybackSpeed,
+} from '../utils';
 
 export function getProjectStoreErrorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -202,7 +232,8 @@ interface ProjectState {
     isNarrationLocked: boolean,
     captions: Caption[],
     captionSettings: CaptionSettings,
-    isCaptionsLocked: boolean
+    isCaptionsLocked: boolean,
+    bgmClips?: BgmClip[]
   ) => Promise<void>;
 
   saveProjectAuto: (
@@ -214,7 +245,8 @@ interface ProjectState {
     isNarrationLocked: boolean,
     captions: Caption[],
     captionSettings: CaptionSettings,
-    isCaptionsLocked: boolean
+    isCaptionsLocked: boolean,
+    bgmClips?: BgmClip[]
   ) => Promise<boolean>;
 
   loadProjectFromSlot: (slot: SaveSlot) => Promise<{
@@ -227,6 +259,18 @@ interface ProjectState {
     captions: Caption[];
     captionSettings: CaptionSettings;
     isCaptionsLocked: boolean;
+    /** 動画タイトル（Issue #211）。旧データは既定値で補完済み */
+    videoTitle: VideoTitleSettings;
+    /** 範囲指定ウォーターマーク（Issue #210）。旧データは画像なしで補完済み */
+    watermarkOverlay: WatermarkOverlay;
+    /** エンドロール。旧データは既定値（無効・5秒・黒）で補完済み */
+    endrollOverlay: EndrollOverlay;
+    bgmClips: BgmClip[];
+    bgmAutoAdjustToTimeline: boolean;
+    projectPosterMode: 'auto' | 'manual';
+    projectPosterTimelineTime?: number;
+    projectPosterDataUrl: string | null;
+    projectPosterAspectRatio: AspectRatio;
   } | null>;
 
   deleteAllSaves: () => Promise<void>;
@@ -261,7 +305,7 @@ function enqueueProjectSave<T>(task: () => Promise<T>): Promise<T> {
 async function readSerializableFileData(params: {
   file: File;
   fallbackUrl?: string;
-  kind: 'メディア' | 'BGM' | 'ナレーション';
+  kind: 'メディア' | 'BGM' | 'ナレーション' | 'ウォーターマーク' | 'エンドロール';
 }): Promise<ArrayBuffer> {
   const persistence = getProjectPersistenceAdapter();
   try {
@@ -291,6 +335,107 @@ async function readSerializableFileData(params: {
   }
 }
 
+async function serializeWatermarkOverlay(
+  overlay: WatermarkOverlay,
+): Promise<SerializedWatermarkOverlay | undefined> {
+  if (!(overlay.file instanceof File)) return undefined;
+  return {
+    fileName: overlay.file.name,
+    fileType: overlay.file.type,
+    fileLastModified: overlay.file.lastModified,
+    fileData: await readSerializableFileData({
+      file: overlay.file,
+      fallbackUrl: overlay.url ?? undefined,
+      kind: 'ウォーターマーク',
+    }),
+    enabled: overlay.enabled,
+    scope: overlay.scope,
+    startTime: overlay.startTime,
+    endTime: overlay.endTime,
+    positionX: overlay.positionX,
+    positionY: overlay.positionY,
+    size: overlay.size,
+    opacity: overlay.opacity,
+    rotation: overlay.rotation,
+    mask: overlay.mask,
+    maskSize: overlay.maskSize,
+    feather: overlay.feather,
+    fadeIn: overlay.fadeIn,
+    fadeOut: overlay.fadeOut,
+    fadeInDuration: overlay.fadeInDuration,
+    fadeOutDuration: overlay.fadeOutDuration,
+  };
+}
+
+function deserializeWatermarkOverlay(
+  data: SerializedWatermarkOverlay | null | undefined,
+): WatermarkOverlay {
+  if (!data || !isValidArrayBuffer(data.fileData)) {
+    return normalizeWatermarkOverlay(undefined);
+  }
+  const file = getProjectPersistenceAdapter().arrayBufferToFile(
+    data.fileData,
+    data.fileName,
+    data.fileType,
+  );
+  return normalizeWatermarkOverlay({
+    ...data,
+    file,
+    url: URL.createObjectURL(file),
+  });
+}
+
+async function serializeEndrollOverlay(
+  endroll: EndrollOverlay,
+): Promise<SerializedEndrollOverlay | undefined> {
+  if (!(endroll.file instanceof File)) return undefined;
+  return {
+    fileName: endroll.file.name,
+    fileType: endroll.file.type,
+    fileLastModified: endroll.file.lastModified,
+    fileData: await readSerializableFileData({
+      file: endroll.file,
+      fallbackUrl: endroll.url ?? undefined,
+      kind: 'エンドロール',
+    }),
+    enabled: endroll.enabled,
+    durationSec: endroll.durationSec,
+    backgroundMode: endroll.backgroundMode,
+    backgroundColor: endroll.backgroundColor,
+    bgmFadeOut: endroll.bgmFadeOut,
+    positionX: endroll.positionX,
+    positionY: endroll.positionY,
+    size: endroll.size,
+    opacity: endroll.opacity,
+    rotation: endroll.rotation,
+    mask: endroll.mask,
+    maskSize: endroll.maskSize,
+    feather: endroll.feather,
+    fadeIn: endroll.fadeIn,
+    fadeOut: endroll.fadeOut,
+    fadeInDuration: endroll.fadeInDuration,
+    fadeOutDuration: endroll.fadeOutDuration,
+  };
+}
+
+function deserializeEndrollOverlay(
+  data: SerializedEndrollOverlay | null | undefined,
+): EndrollOverlay {
+  if (!data || !isValidArrayBuffer(data.fileData)) {
+    return normalizeEndrollOverlay(undefined);
+  }
+  const file = getProjectPersistenceAdapter().arrayBufferToFile(
+    data.fileData,
+    data.fileName,
+    data.fileType,
+  );
+  return normalizeEndrollOverlay({
+    ...data,
+    file,
+    url: URL.createObjectURL(file),
+  });
+}
+
 async function serializeMediaItem(item: MediaItem): Promise<SerializedMediaItem> {
   const fileData = isValidArrayBuffer(item.fileData) ? item.fileData : await readSerializableFileData({
     file: item.file,
@@ -316,15 +461,62 @@ async function serializeMediaItem(item: MediaItem): Promise<SerializedMediaItem>
     scale: item.scale,
     positionX: item.positionX,
     positionY: item.positionY,
+    rotation: normalizeRotation(item.rotation),
+    blur: normalizeMediaBlur(item.blur),
     isTransformOpen: item.isTransformOpen,
     isLocked: item.isLocked,
     sourceWidth: item.sourceWidth,
     sourceHeight: item.sourceHeight,
+    transitionToNext: item.transitionToNext ?? null,
+    thumbnailMode: item.type === 'video'
+      ? (item.thumbnailMode === 'manual' ? 'manual' : 'auto')
+      : undefined,
+    thumbnailSourceTime: item.type === 'video' && Number.isFinite(item.thumbnailSourceTime)
+      ? item.thumbnailSourceTime
+      : undefined,
+    playbackSpeed: item.type === 'video'
+      ? normalizeVideoPlaybackSpeed(item.playbackSpeed)
+      : undefined,
+    showSpeedBadge: item.type === 'video' ? Boolean(item.showSpeedBadge) : undefined,
+    speedBadgeLabelStyle: item.type === 'video'
+      ? normalizeSpeedBadgeLabelStyle(item.speedBadgeLabelStyle)
+      : undefined,
+    speedBadgePositionX: item.type === 'video' && Number.isFinite(item.speedBadgePositionX)
+      ? item.speedBadgePositionX
+      : undefined,
+    speedBadgePositionY: item.type === 'video' && Number.isFinite(item.speedBadgePositionY)
+      ? item.speedBadgePositionY
+      : undefined,
   };
 }
 
 function deserializeMediaItem(data: SerializedMediaItem): MediaItem {
   const file = getProjectPersistenceAdapter().arrayBufferToFile(data.fileData, data.fileName, data.fileType);
+  const thumbnailMode = data.type === 'video'
+    ? (data.thumbnailMode === 'manual' ? 'manual' as const : 'auto' as const)
+    : undefined;
+  const thumbnailSourceTime = data.type === 'video' && Number.isFinite(data.thumbnailSourceTime)
+    ? (data.thumbnailSourceTime as number)
+    : undefined;
+  const playbackSpeed = data.type === 'video'
+    ? normalizeVideoPlaybackSpeed(data.playbackSpeed)
+    : undefined;
+  const showSpeedBadge = data.type === 'video' ? Boolean(data.showSpeedBadge) : undefined;
+  const speedBadgeLabelStyle = data.type === 'video'
+    ? normalizeSpeedBadgeLabelStyle(data.speedBadgeLabelStyle ?? DEFAULT_SPEED_BADGE_LABEL_STYLE)
+    : undefined;
+  const badgePos = data.type === 'video'
+    ? normalizeSpeedBadgePosition(data.speedBadgePositionX, data.speedBadgePositionY)
+    : null;
+  // 動画は trim + speed から timeline 尺を再計算（旧データで speed 未保存でも 1 で一致）
+  const duration = data.type === 'video'
+    ? computeVideoTimelineDurationFromTrim({
+      trimStart: data.trimStart,
+      trimEnd: data.trimEnd,
+      originalDuration: data.originalDuration,
+      playbackSpeed,
+    })
+    : data.duration;
   return {
     id: data.id,
     file,
@@ -337,17 +529,49 @@ function deserializeMediaItem(data: SerializedMediaItem): MediaItem {
     fadeOut: data.fadeOut,
     fadeInDuration: data.fadeInDuration,
     fadeOutDuration: data.fadeOutDuration,
-    duration: data.duration,
+    duration,
     originalDuration: data.originalDuration,
     trimStart: data.trimStart,
     trimEnd: data.trimEnd,
     scale: data.scale,
     positionX: data.positionX,
     positionY: data.positionY,
+    rotation: normalizeRotation(data.rotation),
+    blur: normalizeMediaBlur(data.blur),
     isTransformOpen: data.isTransformOpen,
     isLocked: data.isLocked,
     sourceWidth: data.sourceWidth,
     sourceHeight: data.sourceHeight,
+    transitionToNext: data.transitionToNext ?? null,
+    thumbnailMode,
+    thumbnailSourceTime,
+    playbackSpeed,
+    showSpeedBadge,
+    speedBadgeLabelStyle,
+    speedBadgePositionX: badgePos?.x,
+    speedBadgePositionY: badgePos?.y,
+  };
+}
+
+// 複数 BGM クリップ使用時、iOS / 旧バージョン互換のため先頭クリップを
+// レガシー単一 BGM（AudioTrack）形式へ近似変換してミラー保存する。
+function deriveLegacyBgmMirror(bgmClips: BgmClip[]): AudioTrack | null {
+  const first = bgmClips[0];
+  if (!first) return null;
+  const trimStart = Number.isFinite(first.trimStart) ? Math.max(0, first.trimStart) : 0;
+  return {
+    file: first.file,
+    url: first.url,
+    blobUrl: first.blobUrl,
+    startPoint: trimStart,
+    delay: Math.max(0, first.startTime),
+    volume: first.volume,
+    fadeIn: first.fadeIn ?? false,
+    fadeOut: first.fadeOut ?? false,
+    fadeInDuration: first.fadeInDuration ?? 2.0,
+    fadeOutDuration: first.fadeOutDuration ?? 2.0,
+    duration: first.duration,
+    isAi: false,
   };
 }
 
@@ -464,6 +688,11 @@ async function serializeNarrationClip(clip: NarrationClip): Promise<SerializedNa
     aiScript: clip.aiScript,
     aiVoice: clip.aiVoice,
     aiVoiceStyle: clip.aiVoiceStyle,
+    aiNarrationScene: clip.aiNarrationScene,
+    fadeIn: clip.fadeIn,
+    fadeOut: clip.fadeOut,
+    fadeInDuration: clip.fadeInDuration,
+    fadeOutDuration: clip.fadeOutDuration,
   };
 }
 
@@ -506,6 +735,11 @@ function deserializeNarrationClip(data: SerializedNarrationClip): NarrationClip 
     aiScript: data.aiScript,
     aiVoice: data.aiVoice as NarrationClip['aiVoice'],
     aiVoiceStyle: data.aiVoiceStyle,
+    aiNarrationScene: data.aiNarrationScene,
+    fadeIn: data.fadeIn,
+    fadeOut: data.fadeOut,
+    fadeInDuration: data.fadeInDuration,
+    fadeOutDuration: data.fadeOutDuration,
   };
 }
 
@@ -539,10 +773,22 @@ function serializeCaption(caption: Caption): SerializedCaption {
     overridePosition: caption.overridePosition,
     overrideFontStyle: caption.overrideFontStyle,
     overrideFontSize: caption.overrideFontSize,
+    overrideFontColor: caption.overrideFontColor,
+    overrideStrokeColor: caption.overrideStrokeColor,
+    overrideStrokeWidth: caption.overrideStrokeWidth,
+    overrideBlur: caption.overrideBlur,
+    overrideBackgroundEnabled: caption.overrideBackgroundEnabled,
+    overrideBackgroundColor: caption.overrideBackgroundColor,
+    overrideBackgroundOpacity: caption.overrideBackgroundOpacity,
+    overrideBackgroundRadius: caption.overrideBackgroundRadius,
     overrideFadeIn: caption.overrideFadeIn,
     overrideFadeOut: caption.overrideFadeOut,
     overrideFadeInDuration: caption.overrideFadeInDuration,
     overrideFadeOutDuration: caption.overrideFadeOutDuration,
+    overrideFontSizeCustom: caption.overrideFontSizeCustom,
+    overridePositionCustom: caption.overridePositionCustom,
+    sequentialFadeMode: caption.sequentialFadeMode,
+    sequentialGapSec: caption.sequentialGapSec,
   };
 }
 
@@ -559,10 +805,22 @@ function deserializeCaption(data: SerializedCaption): Caption {
     overridePosition: data.overridePosition,
     overrideFontStyle: data.overrideFontStyle,
     overrideFontSize: data.overrideFontSize,
+    overrideFontColor: data.overrideFontColor,
+    overrideStrokeColor: data.overrideStrokeColor,
+    overrideStrokeWidth: data.overrideStrokeWidth,
+    overrideBlur: data.overrideBlur,
+    overrideBackgroundEnabled: data.overrideBackgroundEnabled,
+    overrideBackgroundColor: data.overrideBackgroundColor,
+    overrideBackgroundOpacity: data.overrideBackgroundOpacity,
+    overrideBackgroundRadius: data.overrideBackgroundRadius,
     overrideFadeIn: data.overrideFadeIn,
     overrideFadeOut: data.overrideFadeOut,
     overrideFadeInDuration: data.overrideFadeInDuration,
     overrideFadeOutDuration: data.overrideFadeOutDuration,
+    overrideFontSizeCustom: data.overrideFontSizeCustom,
+    overridePositionCustom: data.overridePositionCustom,
+    sequentialFadeMode: data.sequentialFadeMode,
+    sequentialGapSec: data.sequentialGapSec,
   };
 }
 
@@ -590,7 +848,8 @@ export const useProjectStore = create<ProjectState>()(
         isNarrationLocked,
         captions,
         captionSettings,
-        isCaptionsLocked
+        isCaptionsLocked,
+        bgmClips = []
       ) => {
         const operationId = createDiagnosticId('manual-save');
         set({ isSaving: true });
@@ -605,9 +864,18 @@ export const useProjectStore = create<ProjectState>()(
         try {
           const projectData = await enqueueProjectSave(async () => {
             const serializedMediaItems = await Promise.all(mediaItems.map(serializeMediaItem));
-            const serializedBgm = bgm ? await serializeAudioTrack(bgm) : null;
+            // bgmClips がある場合は先頭クリップのミラーを bgm として保存（iOS/旧版互換）
+            const effectiveBgm = bgmClips.length > 0 ? deriveLegacyBgmMirror(bgmClips) : bgm;
+            const serializedBgm = effectiveBgm ? await serializeAudioTrack(effectiveBgm) : null;
+            const serializedBgmClips = await Promise.all(bgmClips.map(serializeNarrationClip));
             const serializedNarrations = await Promise.all(narrations.map(serializeNarrationClip));
             const serializedCaptions = captions.map(serializeCaption);
+            const serializedWatermark = await serializeWatermarkOverlay(
+              useOverlayStore.getState().watermark,
+            );
+            const serializedEndroll = await serializeEndrollOverlay(
+              useOverlayStore.getState().endroll,
+            );
 
             const nextProjectData: ProjectData = {
               slot: 'manual',
@@ -622,6 +890,20 @@ export const useProjectStore = create<ProjectState>()(
               captions: serializedCaptions,
               captionSettings,
               isCaptionsLocked,
+              bgmClips: serializedBgmClips,
+              bgmAutoAdjustToTimeline: useAudioStore.getState().bgmAutoAdjustToTimeline !== false,
+              aspectRatio: useCanvasStore.getState().aspectRatio,
+              projectPosterMode: useMediaStore.getState().projectPosterMode,
+              projectPosterTimelineTime: useMediaStore.getState().projectPosterTimelineTime,
+              projectPosterDataUrl: useMediaStore.getState().projectPosterDataUrl,
+              projectPosterAspectRatio: useMediaStore.getState().projectPosterAspectRatio,
+              // 動画タイトル（Issue #211）。キャプションとは別管理なので
+              // captions / captionSettings とは独立したフィールドへ保存する。
+              // 呼び出し側の引数を増やさず、保存時にストアから直接読む
+              // （bgmAutoAdjustToTimeline / aspectRatio / projectPoster* と同じ方式）
+              videoTitle: useCaptionStore.getState().title,
+              watermarkOverlay: serializedWatermark,
+              endrollOverlay: serializedEndroll,
             };
 
             await getProjectPersistenceAdapter().saveProject(nextProjectData);
@@ -670,9 +952,21 @@ export const useProjectStore = create<ProjectState>()(
         isNarrationLocked,
         captions,
         captionSettings,
-        isCaptionsLocked
+        isCaptionsLocked,
+        bgmClips = []
       ) => {
-        if (mediaItems.length === 0 && !bgm && narrations.length === 0 && captions.length === 0) {
+        // 動画タイトル（Issue #211）だけが入力されている状態も「中身あり」として保存する
+        const hasVideoTitleText = useCaptionStore.getState().title.text.trim().length > 0;
+        const hasWatermarkImage = useOverlayStore.getState().watermark.file instanceof File;
+        if (
+          mediaItems.length === 0 &&
+          !bgm &&
+          bgmClips.length === 0 &&
+          narrations.length === 0 &&
+          captions.length === 0 &&
+          !hasVideoTitleText &&
+          !hasWatermarkImage
+        ) {
           return false;
         }
 
@@ -689,9 +983,18 @@ export const useProjectStore = create<ProjectState>()(
         try {
           const projectData = await enqueueProjectSave(async () => {
             const serializedMediaItems = await Promise.all(mediaItems.map(serializeMediaItem));
-            const serializedBgm = bgm ? await serializeAudioTrack(bgm) : null;
+            // bgmClips がある場合は先頭クリップのミラーを bgm として保存（iOS/旧版互換）
+            const effectiveBgm = bgmClips.length > 0 ? deriveLegacyBgmMirror(bgmClips) : bgm;
+            const serializedBgm = effectiveBgm ? await serializeAudioTrack(effectiveBgm) : null;
+            const serializedBgmClips = await Promise.all(bgmClips.map(serializeNarrationClip));
             const serializedNarrations = await Promise.all(narrations.map(serializeNarrationClip));
             const serializedCaptions = captions.map(serializeCaption);
+            const serializedWatermark = await serializeWatermarkOverlay(
+              useOverlayStore.getState().watermark,
+            );
+            const serializedEndroll = await serializeEndrollOverlay(
+              useOverlayStore.getState().endroll,
+            );
 
             const nextProjectData: ProjectData = {
               slot: 'auto',
@@ -706,6 +1009,20 @@ export const useProjectStore = create<ProjectState>()(
               captions: serializedCaptions,
               captionSettings,
               isCaptionsLocked,
+              bgmClips: serializedBgmClips,
+              bgmAutoAdjustToTimeline: useAudioStore.getState().bgmAutoAdjustToTimeline !== false,
+              aspectRatio: useCanvasStore.getState().aspectRatio,
+              projectPosterMode: useMediaStore.getState().projectPosterMode,
+              projectPosterTimelineTime: useMediaStore.getState().projectPosterTimelineTime,
+              projectPosterDataUrl: useMediaStore.getState().projectPosterDataUrl,
+              projectPosterAspectRatio: useMediaStore.getState().projectPosterAspectRatio,
+              // 動画タイトル（Issue #211）。キャプションとは別管理なので
+              // captions / captionSettings とは独立したフィールドへ保存する。
+              // 呼び出し側の引数を増やさず、保存時にストアから直接読む
+              // （bgmAutoAdjustToTimeline / aspectRatio / projectPoster* と同じ方式）
+              videoTitle: useCaptionStore.getState().title,
+              watermarkOverlay: serializedWatermark,
+              endrollOverlay: serializedEndroll,
             };
 
             await getProjectPersistenceAdapter().saveProject(nextProjectData);
@@ -773,18 +1090,36 @@ export const useProjectStore = create<ProjectState>()(
 
           const mediaItems = data.mediaItems.map(deserializeMediaItem);
           const bgm = data.bgm ? deserializeAudioTrack(data.bgm) : null;
+          const bgmClips = (data.bgmClips ?? []).map(deserializeNarrationClip);
           const narrations = (data.narrations && data.narrations.length > 0)
             ? data.narrations.map(deserializeNarrationClip)
             : (data.narration ? [convertLegacyNarrationToClip(deserializeAudioTrack(data.narration))] : []);
           const captions = data.captions.map(deserializeCaption);
+
+          // 出力の向きを復元（旧データは landscape 後方互換）。
+          // メディア寸法の反映（applyFromSource）より前に向きを確定させておく。
+          const loadedAspectRatio: AspectRatio = data.aspectRatio === 'portrait' ? 'portrait' : 'landscape';
+          const loadedPosterAspectRatio: AspectRatio = data.projectPosterAspectRatio === 'portrait'
+            ? 'portrait'
+            : data.projectPosterAspectRatio === 'landscape'
+              ? 'landscape'
+              : loadedAspectRatio;
+          const hasCompatibleManualPoster = data.projectPosterMode === 'manual'
+            && loadedPosterAspectRatio === loadedAspectRatio;
+          const hasCompatiblePosterImage = loadedPosterAspectRatio === loadedAspectRatio;
+          useCanvasStore.getState().setAspectRatio(loadedAspectRatio);
 
           useLogStore.getState().info('SYSTEM', 'プロジェクト読み込み完了', {
             operationId,
             slot,
             mediaCount: mediaItems.length,
             hasBgm: !!bgm,
+            bgmClipCount: bgmClips.length,
             narrationCount: narrations.length,
             captionCount: captions.length,
+            aspectRatio: loadedAspectRatio,
+            projectPosterAspectRatio: loadedPosterAspectRatio,
+            projectPosterMode: hasCompatibleManualPoster ? 'manual' : 'auto',
             savedAt: data.savedAt,
           });
           set({ isLoading: false });
@@ -799,6 +1134,20 @@ export const useProjectStore = create<ProjectState>()(
             captions,
             captionSettings: data.captionSettings,
             isCaptionsLocked: data.isCaptionsLocked,
+            // 動画タイトル（Issue #211）。旧データには無いため既定値で補完する
+            videoTitle: normalizeVideoTitleSettings(data.videoTitle),
+            // ウォーターマーク（Issue #210）。旧データには無いため画像なしで補完する
+            watermarkOverlay: deserializeWatermarkOverlay(data.watermarkOverlay),
+            // エンドロール。旧データには無いため既定値（無効・5秒・黒）で補完する
+            endrollOverlay: deserializeEndrollOverlay(data.endrollOverlay),
+            bgmClips,
+            bgmAutoAdjustToTimeline: data.bgmAutoAdjustToTimeline !== false,
+            projectPosterMode: hasCompatibleManualPoster ? 'manual' as const : 'auto' as const,
+            projectPosterTimelineTime: hasCompatibleManualPoster && Number.isFinite(data.projectPosterTimelineTime)
+              ? Math.max(0, data.projectPosterTimelineTime as number)
+              : undefined,
+            projectPosterDataUrl: hasCompatiblePosterImage ? (data.projectPosterDataUrl ?? null) : null,
+            projectPosterAspectRatio: loadedAspectRatio,
           };
         } catch (error) {
           useLogStore.getState().error('SYSTEM', 'プロジェクト読み込み失敗', {

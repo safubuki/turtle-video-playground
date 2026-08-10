@@ -66,13 +66,28 @@ export default defineConfig({
     port: 3000,
     open: true,
   },
+  // `/*! ... */` の法的コメントをミニファイ後も残す（既定の esbuild は除去する）。
+  // 著作権表示を配布物へ残すためだけの設定で、実行時の挙動には影響しない。
+  esbuild: {
+    legalComments: 'inline',
+  },
   build: {
     outDir: 'dist',
     sourcemap: true,
+    rollupOptions: {
+      output: {
+        // 著作権表示はミニファイでコメントが除去されても残るよう banner で出力へ焼き込む。
+        // GPL-3.0 の頒布時告知を満たす目的。表示のみで実行時の挙動には影響しない。
+        banner: '/*! Turtle Video | Copyright (C) 2026 safubuki (Turtle Village) | GPL-3.0-or-later | https://github.com/safubuki/turtle-video */',
+      },
+    },
   },
   test: {
     globals: true,
     environment: 'jsdom',
+    // jsdom の重いテスト群を並列実行した際だけ既定 5 秒を超える誤失敗を防ぐ。
+    // 単体実行では 1 秒未満で完了するため、処理の遅延を隠す目的ではない。
+    testTimeout: 15_000,
     setupFiles: ['./src/test/setup.ts'],
     include: ['src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}'],
     coverage: {

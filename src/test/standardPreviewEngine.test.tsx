@@ -17,6 +17,7 @@ import type {
   NarrationClip,
 } from '../types';
 import type { PlatformCapabilities } from '../utils/platform';
+import { DEFAULT_VIDEO_TITLE_SETTINGS } from '../utils/videoTitle';
 
 const TEST_PREVIEW_START_SETTLE_MS = 60;
 
@@ -162,6 +163,7 @@ function createMockCanvasContext(canvasSize: { width: number; height: number } =
     translate: vi.fn(),
     scale: vi.fn(),
     globalAlpha: 1,
+    filter: 'none',
     fillStyle: '#000000',
   } as unknown as CanvasRenderingContext2D;
 }
@@ -201,6 +203,7 @@ describe('standard preview engine', () => {
     reqId?: number | null;
     loopId?: number;
     isPlaying?: boolean;
+    enableWebCodecsExport?: boolean;
   }) {
     const mediaItems = options?.mediaItems ?? [createVideoItem()];
     const mediaItem = mediaItems[0];
@@ -221,6 +224,10 @@ describe('standard preview engine', () => {
     const pause = vi.fn();
     const resetInactiveVideos = vi.fn();
     const clearExport = vi.fn();
+    const startWebCodecsExport = vi.fn();
+    const stopWebCodecsExport = vi.fn();
+    const completeWebCodecsExport = vi.fn();
+    const logInfo = vi.fn();
     const primePreviewAudioOnlyTracksAtTimeSpy =
       options?.primePreviewAudioOnlyTracksAtTime ?? vi.fn<(playbackTime: number) => void>();
     const totalDurationRef = createRef(
@@ -241,6 +248,8 @@ describe('standard preview engine', () => {
         narrationsRef: createRef<NarrationClip[]>(options?.narrations ?? []),
         captionsRef: createRef<Caption[]>([]),
         captionSettingsRef: createRef({} as CaptionSettings),
+        videoTitle: DEFAULT_VIDEO_TITLE_SETTINGS,
+        videoTitleRef: createRef(DEFAULT_VIDEO_TITLE_SETTINGS),
         totalDurationRef,
         currentTimeRef,
         canvasRef: createRef<HTMLCanvasElement | null>(options?.canvas ?? null),
@@ -255,7 +264,11 @@ describe('standard preview engine', () => {
         } as unknown as AudioContext)),
         sourceNodesRef: createRef({}),
         gainNodesRef: createRef(options?.gainNodes ?? {}),
-        masterDestRef: createRef(null),
+        masterDestRef: createRef(
+          options?.enableWebCodecsExport
+            ? ({} as MediaStreamAudioDestinationNode)
+            : null,
+        ),
         audioRoutingModeRef: createRef<'preview' | 'export'>('preview'),
         reqIdRef,
         startTimeRef,
@@ -313,10 +326,10 @@ describe('standard preview engine', () => {
         preparePreviewAudioNodesForUpcomingVideos: vi.fn(),
         primePreviewAudioOnlyTracksAtTime: primePreviewAudioOnlyTracksAtTimeSpy,
         resetInactiveVideos,
-        startWebCodecsExport: vi.fn(),
-        stopWebCodecsExport: vi.fn(),
-        completeWebCodecsExport: vi.fn(),
-        logInfo: vi.fn(),
+        startWebCodecsExport,
+        stopWebCodecsExport,
+        completeWebCodecsExport,
+        logInfo,
         logWarn: vi.fn(),
         logDebug: vi.fn(),
       }),
@@ -335,6 +348,10 @@ describe('standard preview engine', () => {
       loopIdRef,
       totalDurationRef,
       resetInactiveVideos,
+      startWebCodecsExport,
+      stopWebCodecsExport,
+      completeWebCodecsExport,
+      logInfo,
       primePreviewAudioOnlyTracksAtTime: primePreviewAudioOnlyTracksAtTimeSpy,
       hook,
     };
@@ -372,6 +389,8 @@ describe('standard preview engine', () => {
         narrationsRef: createRef<NarrationClip[]>(options?.narrations ?? []),
         captionsRef: createRef<Caption[]>([]),
         captionSettingsRef: createRef({} as CaptionSettings),
+        videoTitle: DEFAULT_VIDEO_TITLE_SETTINGS,
+        videoTitleRef: createRef(DEFAULT_VIDEO_TITLE_SETTINGS),
         totalDurationRef: createRef(
           options?.totalDuration ?? mediaItems.reduce((sum, item) => sum + item.duration, 0),
         ),
@@ -445,6 +464,33 @@ describe('standard preview engine', () => {
     return { canvasContext, hook, logInfo, logWarn };
   }
 
+  it('画像ぼかしは素材外の黒背景を混ぜず、標準preview/export共通Canvasへ平均化描画する', () => {
+    const imageItem = createImageItem({ id: 'blurred-image', blur: 15, duration: 2 });
+    const imageElement = {
+      tagName: 'IMG',
+      complete: true,
+      naturalWidth: 1920,
+      naturalHeight: 1080,
+    } as unknown as HTMLImageElement;
+    const { canvasContext, hook } = setupRenderFrameHarness({
+      mediaItems: [imageItem],
+      mediaElements: { [imageItem.id]: imageElement } as MediaElementsRef,
+      totalDuration: 2,
+    });
+    let sourceAtDraw: CanvasImageSource | null = null;
+    (canvasContext.drawImage as ReturnType<typeof vi.fn>).mockImplementation((source) => {
+      sourceAtDraw = source as CanvasImageSource;
+    });
+
+    hook.result.current.renderFrame(0.5, true, false);
+
+    expect(sourceAtDraw).toBeInstanceOf(HTMLCanvasElement);
+    expect(sourceAtDraw).not.toBe(imageElement);
+    const blurredCanvas = sourceAtDraw as unknown as HTMLCanvasElement;
+    expect(blurredCanvas.width).toBeLessThan(imageElement.naturalWidth);
+    expect(canvasContext.filter).toBe('none');
+  });
+
   it('paused seek 後は active video 準備完了を待ってから再生を始める', async () => {
     const { videoElement, requestAnimationFrameSpy, setCurrentTime, play, hook } =
       setupPreviewEngineHarness();
@@ -466,6 +512,315 @@ describe('standard preview engine', () => {
     expect(requestAnimationFrameSpy).toHaveBeenCalledTimes(1);
     expect(setCurrentTime).toHaveBeenCalledWith(2);
     expect(play).toHaveBeenCalledTimes(1);
+  });
+
+  it('image-only export advances image, caption, and fade timing one submitted frame at a time', async () => {
+    const imageItem = createImageItem({ duration: 7.5, fadeOut: true, fadeOutDuration: 1 });
+    const canvas = {
+      getContext: vi.fn(() => createMockCanvasContext()),
+    } as unknown as HTMLCanvasElement;
+    vi.spyOn(playbackClock, 'getStandardPreviewNow').mockReturnValue(7500);
+    const {
+      hook,
+      loopIdRef,
+      currentTimeRef,
+      setCurrentTime,
+      startWebCodecsExport,
+      completeWebCodecsExport,
+      logInfo,
+    } = setupPreviewEngineHarness({
+      mediaItems: [imageItem],
+      mediaElements: {},
+      totalDuration: 7.5,
+      canvas,
+      enableWebCodecsExport: true,
+    });
+
+    const startPromise = hook.result.current.startEngine(0, true);
+    await vi.advanceTimersByTimeAsync(300);
+    await startPromise;
+
+    expect(startWebCodecsExport).toHaveBeenCalledTimes(1);
+    expect(logInfo).toHaveBeenCalledWith(
+      'RENDER',
+      'standard.export.pacing.selected',
+      expect.objectContaining({ mode: 'video-frame-driven', hasVideo: false }),
+    );
+
+    const audioSources = startWebCodecsExport.mock.calls[0]?.[4];
+    expect(audioSources).toBeDefined();
+    audioSources.onAudioPreRenderComplete?.();
+    audioSources.onVideoFrameSubmitted?.(195);
+    hook.result.current.loop(true, loopIdRef.current);
+
+    expect(currentTimeRef.current).toBeCloseTo(6.5, 3);
+    const lastSetCurrentTimeCall = setCurrentTime.mock.calls[setCurrentTime.mock.calls.length - 1];
+    expect(lastSetCurrentTimeCall?.[0]).toBeCloseTo(6.5, 3);
+    expect(completeWebCodecsExport).not.toHaveBeenCalled();
+
+    const updateCountAtFrame195 = setCurrentTime.mock.calls.length;
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(setCurrentTime).toHaveBeenCalledTimes(updateCountAtFrame195);
+
+    audioSources.onVideoFrameSubmitted?.(225);
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(completeWebCodecsExport).toHaveBeenCalledTimes(1);
+    // 終端では表示上の現在時刻を総尺へスナップする（最終フレーム開始時刻 7.466s のまま
+    // 止めると formatTime の floor で「0:07 / 0:07」等の 1 秒ズレに見える回帰の防止）。
+    // エクスポート済みファイルの尺には影響しない（UI 表示のみ）。
+    expect(currentTimeRef.current).toBeCloseTo(7.5, 3);
+    const finalSetCurrentTimeCall = setCurrentTime.mock.calls[setCurrentTime.mock.calls.length - 1];
+    expect(finalSetCurrentTimeCall?.[0]).toBeCloseTo(7.5, 3);
+  });
+
+  it('video export excludes VideoEncoder backpressure waits from the wall-clock timeline', async () => {
+    const videoItem = createVideoItem({
+      duration: 6,
+      originalDuration: 6,
+      trimStart: 0,
+      trimEnd: 6,
+    });
+    const videoElement = createMockVideoElement();
+    videoElement.readyState = 4;
+    videoElement.seeking = false;
+    videoElement.currentTime = 0;
+    const canvas = {
+      getContext: vi.fn(() => createMockCanvasContext()),
+    } as unknown as HTMLCanvasElement;
+    let nowMs = 0;
+    vi.spyOn(playbackClock, 'getStandardPreviewNow').mockImplementation(() => nowMs);
+    const {
+      hook,
+      loopIdRef,
+      currentTimeRef,
+      startWebCodecsExport,
+    } = setupPreviewEngineHarness({
+      mediaItems: [videoItem],
+      mediaElements: {
+        [videoItem.id]: videoElement as unknown as HTMLVideoElement,
+      },
+      totalDuration: 6,
+      canvas,
+      enableWebCodecsExport: true,
+    });
+
+    const startPromise = hook.result.current.startEngine(0, true);
+    await vi.advanceTimersByTimeAsync(350);
+    await startPromise;
+
+    const audioSources = startWebCodecsExport.mock.calls[0]?.[4];
+    expect(audioSources).toBeDefined();
+    audioSources.onAudioPreRenderComplete?.();
+
+    nowMs = 1000;
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(currentTimeRef.current).toBeCloseTo(1, 3);
+
+    audioSources.onVideoEncoderBackpressureChange?.(true);
+    expect(videoElement.pause).toHaveBeenCalled();
+
+    nowMs = 4000;
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(currentTimeRef.current).toBeCloseTo(1, 3);
+
+    audioSources.onVideoEncoderBackpressureChange?.(false);
+    nowMs = 5000;
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(currentTimeRef.current).toBeCloseTo(2, 3);
+  });
+
+  it('video→video export は次動画の最初の描画可能フレームだけ待ち、frame index を飛ばさない', async () => {
+    const video1 = createVideoItem({
+      id: 'video-1',
+      duration: 5,
+      originalDuration: 5,
+      trimStart: 0,
+      trimEnd: 5,
+    });
+    const video2 = createVideoItem({
+      id: 'video-2',
+      duration: 5,
+      originalDuration: 6,
+      trimStart: 1,
+      trimEnd: 6,
+    });
+    const el1 = createMockVideoElement();
+    const el2 = createMockVideoElement();
+    const fromTime = 149 / 30;
+    el1.readyState = 4;
+    el1.seeking = false;
+    el1.currentTime = fromTime;
+    el2.readyState = 1;
+    el2.seeking = false;
+    el2.currentTime = 1;
+    const canvas = {
+      getContext: vi.fn(() => createMockCanvasContext()),
+    } as unknown as HTMLCanvasElement;
+    let nowMs = 0;
+    vi.spyOn(playbackClock, 'getStandardPreviewNow').mockImplementation(() => nowMs);
+    const {
+      hook,
+      loopIdRef,
+      currentTimeRef,
+      startWebCodecsExport,
+      logInfo,
+    } = setupPreviewEngineHarness({
+      mediaItems: [video1, video2],
+      mediaElements: {
+        [video1.id]: el1 as unknown as HTMLVideoElement,
+        [video2.id]: el2 as unknown as HTMLVideoElement,
+      },
+      totalDuration: 10,
+      canvas,
+      enableWebCodecsExport: true,
+    });
+
+    const startPromise = hook.result.current.startEngine(fromTime, true);
+    await vi.advanceTimersByTimeAsync(350);
+    await startPromise;
+
+    const audioSources = startWebCodecsExport.mock.calls[0]?.[4];
+    expect(audioSources).toBeDefined();
+    audioSources.onAudioPreRenderComplete?.();
+    expect(audioSources.getRenderedFrameStats?.()).toMatchObject({
+      distinctRenderedFrames: 1,
+      lastRenderedFrameIndex: 149,
+      skippedFrames: 0,
+    });
+
+    // 次動画の先頭へ到達したが readyState=1。active 化で decode は始める一方、
+    // この未描画 frame index は Encoder へ公開せず、境界の最初の CFR slot へ固定する。
+    nowMs = 40;
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(currentTimeRef.current).toBeCloseTo(4.99995, 3);
+    expect(audioSources.getRenderedFrameStats?.()).toMatchObject({
+      distinctRenderedFrames: 2,
+      lastRenderedFrameIndex: 150,
+      skippedFrames: 0,
+    });
+
+    nowMs = 75;
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(currentTimeRef.current).toBeCloseTo(151 / 30, 3);
+    expect(audioSources.getRenderedFrameStats?.()).toMatchObject({
+      distinctRenderedFrames: 2,
+      lastRenderedFrameIndex: 150,
+      skippedFrames: 0,
+    });
+
+    nowMs = 1040;
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(currentTimeRef.current).toBeCloseTo(151 / 30, 3);
+    expect(audioSources.getRenderedFrameStats?.().distinctRenderedFrames).toBe(2);
+
+    el2.readyState = 3;
+    el2.seeking = false;
+    el2.currentTime = 1;
+    nowMs = 2040;
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(audioSources.getRenderedFrameStats?.()).toMatchObject({
+      distinctRenderedFrames: 3,
+      lastRenderedFrameIndex: 151,
+      renderSkipCount: 0,
+      skippedFrames: 0,
+    });
+
+    nowMs = 2074;
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(currentTimeRef.current).toBeCloseTo(152 / 30, 3);
+    expect(audioSources.getRenderedFrameStats?.()).toMatchObject({
+      distinctRenderedFrames: 4,
+      lastRenderedFrameIndex: 152,
+      renderSkipCount: 0,
+      skippedFrames: 0,
+    });
+    expect(el2.preload).toBe('metadata');
+    expect(logInfo.mock.calls.some(([, message]) =>
+      message === 'standard.export.timeline.videoBoundaryPaused')).toBe(true);
+    expect(logInfo.mock.calls.some(([, message]) =>
+      message === 'standard.export.timeline.videoBoundaryResumed')).toBe(true);
+  });
+
+  it('video から始まる export は future data を得るまで開始時計を進めない', async () => {
+    const video = createVideoItem({
+      id: 'video-start',
+      duration: 10,
+      originalDuration: 10,
+      trimStart: 0,
+      trimEnd: 10,
+    });
+    const videoEl = createMockVideoElement();
+    videoEl.readyState = 2;
+    videoEl.seeking = false;
+    videoEl.currentTime = 0;
+    const canvas = {
+      getContext: vi.fn(() => createMockCanvasContext()),
+    } as unknown as HTMLCanvasElement;
+    let nowMs = 0;
+    vi.spyOn(playbackClock, 'getStandardPreviewNow').mockImplementation(() => nowMs);
+    const {
+      hook,
+      loopIdRef,
+      currentTimeRef,
+      startWebCodecsExport,
+      logInfo,
+    } = setupPreviewEngineHarness({
+      mediaItems: [video],
+      mediaElements: {
+        [video.id]: videoEl as unknown as HTMLVideoElement,
+      },
+      totalDuration: 10,
+      canvas,
+      enableWebCodecsExport: true,
+    });
+
+    const startPromise = hook.result.current.startEngine(0, true);
+    await vi.advanceTimersByTimeAsync(350);
+    await startPromise;
+
+    const audioSources = startWebCodecsExport.mock.calls[0]?.[4];
+    expect(audioSources).toBeDefined();
+    audioSources.onAudioPreRenderComplete?.();
+    expect(audioSources.getRenderedFrameStats?.()).toMatchObject({
+      distinctRenderedFrames: 0,
+      skippedFrames: 0,
+    });
+
+    // HAVE_CURRENT_DATA のまま200ms待っても、最初の動画フレームと export 時計を先行させない。
+    nowMs = 200;
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(currentTimeRef.current).toBeCloseTo(0, 6);
+    expect(audioSources.getRenderedFrameStats?.()).toMatchObject({
+      distinctRenderedFrames: 0,
+      skippedFrames: 0,
+    });
+
+    // 将来フレームまでデコードされ native play が成立した時点で index 0 を公開する。
+    videoEl.readyState = 3;
+    nowMs = 233;
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(currentTimeRef.current).toBeCloseTo(0, 6);
+    expect(audioSources.getRenderedFrameStats?.()).toMatchObject({
+      distinctRenderedFrames: 1,
+      lastRenderedFrameIndex: 0,
+      renderSkipCount: 0,
+      skippedFrames: 0,
+    });
+
+    videoEl.currentTime = 1 / 30;
+    nowMs = 267;
+    hook.result.current.loop(true, loopIdRef.current);
+    expect(currentTimeRef.current).toBeCloseTo(1 / 30, 3);
+    expect(audioSources.getRenderedFrameStats?.()).toMatchObject({
+      distinctRenderedFrames: 2,
+      lastRenderedFrameIndex: 1,
+      renderSkipCount: 0,
+      skippedFrames: 0,
+    });
+    expect(videoEl.preload).toBe('metadata');
+    expect(logInfo.mock.calls.some(([, message, details]) =>
+      message === 'standard.export.timeline.videoBoundaryPaused'
+      && details?.boundaryKind === 'export-start')).toBe(true);
   });
 
   it('preview 再生開始では exportUrl を clear しない', async () => {
@@ -1382,7 +1737,7 @@ describe('standard preview engine', () => {
     expect(videoElement.currentTime).toBeCloseTo(0.2);
   });
 
-  it('Android preview は境界後の大きな drift だけを 1 セグメント 1 回だけ recovery seek する', () => {
+  it('Android preview は境界後の大きな drift を最低 1 秒間隔・1 セグメント最大 3 回まで recovery seek する', () => {
     const currentVideo = createVideoItem({
       id: 'video-1',
       duration: 1,
@@ -1431,16 +1786,40 @@ describe('standard preview engine', () => {
         reason: 'timeline-drift',
         videoId: nextVideo.id,
         segmentIndex: 1,
+        recoverySeekCount: 1,
       }),
     );
 
+    // 最低間隔 (1s) 未満では drift が残っていても再実行しない。
     assignedCurrentTime = 0.3;
-    nowSpy.mockReturnValue(3_200);
-    // 同一 segment 内では 2 回目の大きな drift を検知しても recovery seek を再実行しない。
-    hook.result.current.renderFrame(1.8, true, false);
+    nowSpy.mockReturnValue(2_900);
+    hook.result.current.renderFrame(1.75, true, false);
 
     expect(assignedCurrentTime).toBeCloseTo(0.3);
     expect(seekAssignCount).toBe(1);
+
+    // 1 秒以上空けても drift が解消しなければ再試行する (旧実装の 1 回限りでは
+    // その seek 自体が失敗したとき区間まるごとフリーズした)。
+    nowSpy.mockReturnValue(3_200);
+    hook.result.current.renderFrame(1.8, true, false);
+
+    expect(assignedCurrentTime).toBeCloseTo(2.0);
+    expect(seekAssignCount).toBe(2);
+
+    assignedCurrentTime = 0.4;
+    nowSpy.mockReturnValue(4_400);
+    hook.result.current.renderFrame(1.85, true, false);
+
+    expect(assignedCurrentTime).toBeCloseTo(2.05);
+    expect(seekAssignCount).toBe(3);
+
+    // 上限 (3 回) に達したら同一 segment では打ち止めにして seek 連打を避ける。
+    assignedCurrentTime = 0.5;
+    nowSpy.mockReturnValue(5_600);
+    hook.result.current.renderFrame(1.9, true, false);
+
+    expect(assignedCurrentTime).toBeCloseTo(0.5);
+    expect(seekAssignCount).toBe(3);
     nowSpy.mockRestore();
   });
 
@@ -1675,98 +2054,53 @@ describe('standard preview engine', () => {
     expect(outsideWindowVideo.currentTime).toBeCloseTo(1.6);
   });
 
-  it('export モードでタイムライン終端に達したとき completeWebCodecsExport を呼び stopWebCodecsExport を呼ばない', () => {
+  it('export モードでタイムライン終端に達したとき completeWebCodecsExport を呼び stopWebCodecsExport を呼ばない', async () => {
     // タイムライン終端で stopAll() → stopWebCodecsExport({ reason: 'user' }) が誤呼び出しされ
     // blob 生成後の callback が抑止される問題の回帰テスト。
+    // export は壁時計 dilation（exportTimelineSec）で進むため、startEngine + 音声準備完了後に
+    // 壁時計を総尺ぶん進めて終端を到達させる。
     const mediaItem = createVideoItem({ id: 'video-1', duration: 6, trimStart: 0, trimEnd: 6 });
     const videoElement = createMockVideoElement();
-    videoElement.readyState = 2;
+    // このテストは終端処理が対象。export start gate は通過済みの状態にする。
+    videoElement.readyState = 3;
     videoElement.seeking = false;
+    const canvas = {
+      getContext: vi.fn(() => createMockCanvasContext()),
+    } as unknown as HTMLCanvasElement;
 
-    // now=6000ms, startTime=0ms → clampedElapsed = 6 = totalDuration → 終端判定
-    vi.spyOn(playbackClock, 'getStandardPreviewNow').mockReturnValue(6000);
+    let nowMs = 0;
+    vi.spyOn(playbackClock, 'getStandardPreviewNow').mockImplementation(() => nowMs);
 
-    const completeWebCodecsExport = vi.fn();
-    const stopWebCodecsExport = vi.fn();
+    const {
+      hook,
+      loopIdRef,
+      startWebCodecsExport,
+      completeWebCodecsExport,
+      stopWebCodecsExport,
+    } = setupPreviewEngineHarness({
+      mediaItems: [mediaItem],
+      mediaElements: {
+        [mediaItem.id]: videoElement as unknown as HTMLVideoElement,
+      },
+      totalDuration: 6,
+      canvas,
+      enableWebCodecsExport: true,
+    });
 
-    renderHook(() =>
-      usePreviewEngine({
-        captions: [] as Caption[],
-        captionSettings: {} as CaptionSettings,
-        mediaItemsRef: createRef([mediaItem]),
-        bgmRef: createRef<AudioTrack | null>(null),
-        narrationsRef: createRef<NarrationClip[]>([]),
-        captionsRef: createRef<Caption[]>([]),
-        captionSettingsRef: createRef({} as CaptionSettings),
-        totalDurationRef: createRef(6),
-        currentTimeRef: createRef(0),
-        canvasRef: createRef({
-          getContext: vi.fn(() => createMockCanvasContext()),
-        } as unknown as HTMLCanvasElement),
-        mediaElementsRef: createRef({ [mediaItem.id]: videoElement as unknown as HTMLVideoElement } as MediaElementsRef),
-        audioCtxRef: createRef(null),
-        sourceNodesRef: createRef({}),
-        gainNodesRef: createRef({}),
-        masterDestRef: createRef(null),
-        audioRoutingModeRef: createRef<'preview' | 'export'>('preview'),
-        reqIdRef: createRef<number | null>(null),
-        startTimeRef: createRef(0),
-        audioResumeWaitFramesRef: createRef(0),
-        recorderRef: createRef<MediaRecorder | null>(null),
-        loopIdRef: createRef(1),
-        isPlayingRef: createRef(true),
-        isSeekingRef: createRef(false),
-        isSeekPlaybackPreparingRef: createRef(false),
-        activeVideoIdRef: createRef<string | null>(null),
-        videoRecoveryAttemptsRef: createRef({}),
-        exportPlayFailedRef: createRef({}),
-        exportFallbackSeekAtRef: createRef({}),
-        seekingVideosRef: createRef(new Set<string>()),
-        pendingSeekRef: createRef<number | null>(null),
-        wasPlayingBeforeSeekRef: createRef(false),
-        pendingSeekTimeoutRef: createRef<ReturnType<typeof setTimeout> | null>(null),
-        previewPlaybackAttemptRef: createRef(0),
-        requestPreviewAudioRouteRefreshRef: createRef(() => {}),
-        primePreviewAudioOnlyTracksAtTimeRef: createRef(() => {}),
-        endFinalizedRef: createRef(false),
-        previewPlatformPolicy: standardPreviewRuntime.getPreviewPlatformPolicy(
-          getStandardPreviewPlatformCapabilities(createCapabilities()),
-        ),
-        platformCapabilities: { isAndroid: true, isIosSafari: false },
-        setVideoDuration: vi.fn(),
-        setCurrentTime: vi.fn(),
-        setProcessing: vi.fn(),
-        setPreviewPlaying: vi.fn(),
-        setLoading: vi.fn(),
-        setExportPreparationStep: vi.fn(),
-        setExportUrl: vi.fn(),
-        setExportExt: vi.fn(),
-        clearExport: vi.fn(),
-        setError: vi.fn(),
-        play: vi.fn(),
-        pause: vi.fn(),
-        getAudioContext: vi.fn(),
-        cancelPendingPausedSeekWait: vi.fn(),
-        cancelPendingSeekPlaybackPrepare: vi.fn(),
-        detachGlobalSeekEndListeners: vi.fn(),
-        ensureAudioNodeForElement: vi.fn(() => false),
-        detachAudioNode: vi.fn(),
-        preparePreviewAudioNodesForTime: vi.fn(() => ({
-          activeVideoId: mediaItem.id,
-          audibleSourceCount: 1,
-          requiresWebAudio: false,
-        })),
-        preparePreviewAudioNodesForUpcomingVideos: vi.fn(),
-        primePreviewAudioOnlyTracksAtTime: vi.fn(),
-        resetInactiveVideos: vi.fn(),
-        startWebCodecsExport: vi.fn(),
-        stopWebCodecsExport,
-        completeWebCodecsExport,
-        logInfo: vi.fn(),
-        logWarn: vi.fn(),
-        logDebug: vi.fn(),
-      }),
-    ).result.current.loop(true, 1);
+    const startPromise = hook.result.current.startEngine(0, true);
+    await vi.advanceTimersByTimeAsync(350);
+    await startPromise;
+
+    const audioSources = startWebCodecsExport.mock.calls[0]?.[4];
+    expect(audioSources).toBeDefined();
+    audioSources.onAudioPreRenderComplete?.();
+
+    // startEngine 内の初期化 stopAll は export 開始前の掃除なので、終端判定の検証前にクリアする。
+    stopWebCodecsExport.mockClear();
+    completeWebCodecsExport.mockClear();
+
+    nowMs = 6000;
+    hook.result.current.loop(true, loopIdRef.current);
 
     expect(completeWebCodecsExport).toHaveBeenCalledTimes(1);
     expect(stopWebCodecsExport).not.toHaveBeenCalled();

@@ -1,18 +1,57 @@
-import { useCallback, type MutableRefObject } from 'react';
+/**
+ * @file usePreviewEngine.ts (apple-safari flavor)
+ * @author Turtle Village
+ * @copyright Copyright (C) 2026 safubuki (Turtle Village)
+ * @license GPL-3.0-or-later
+ * @description iOS Safari 専用のプレビュー再生エンジン。
+ * WebAudio へ一本化した音声ミックスと、iOS 固有の decode / keep-alive 対策を含む。
+ * standard フレーバーとは物理的に分離されており、このファイルの変更は
+ * Android / PC のプレビューに影響しない。
+ */
+import { useCallback, useRef, type MutableRefObject } from 'react';
 
 import {
   FPS,
 } from '../../../constants';
-import { createCaptionGlyphCanvas } from '../../../utils/canvas';
+import { captureCaptionFreeSnapshot, createCaptionGlyphCanvas, type CaptionFreeSnapshot } from '../../../utils/canvas';
+import { resolveMediaBaseScale } from '../../../stores/canvasStore';
+import {
+  normalizeRotation,
+  prepareUniformMediaBlurSource,
+  resolveMediaBlurPixels,
+  resolveRotatedFitDimensions,
+} from '../../../utils/canvas';
 import type {
   AudioTrack,
   Caption,
+  CaptionFontStyle,
   CaptionSettings,
   MediaElementsRef,
   MediaItem,
   NarrationClip,
+  VideoTitleSettings,
+  WatermarkOverlay,
 } from '../../../types';
-import type { ExportPreparationStep, UseExportReturn } from '../../../hooks/useExport';
+import type { ExportPreparationStep, UseExportReturn } from '../../../hooks/export-strategies/types';
+import {
+  CAPTION_PORTRAIT_BOTTOM_Y_PERCENT,
+  drawCaptionBackgroundBand,
+  isPortraitCanvas,
+  resolveCaptionBackgroundStyle,
+  resolveCaptionGlyphStyle,
+  resolveCaptionLayoutScale,
+} from '../../../utils/captionStyle';
+import { drawVideoTitleFrame } from '../../../utils/videoTitle';
+import { shouldClearPreviewCanvas } from '../../../utils/previewCanvasClear';
+import { drawWatermarkOverlayFrame } from '../../../utils/watermarkOverlay';
+import {
+  applyVideoElementPlaybackRate,
+  drawSpeedBadgeFrame,
+  normalizeVideoPlaybackSpeed,
+  resolveSpeedAwareVideoSyncThresholdSec,
+  resolveVideoSafeEndSourceTime,
+  resolveVideoSourceTime,
+} from '../../../utils/playbackSpeed';
 import type { LogCategory } from '../../../stores/logStore';
 import { useMediaStore, useUIStore } from '../../../stores';
 import type { PlatformCapabilities } from '../../../utils/platform';
@@ -59,11 +98,27 @@ interface PreparedPreviewAudioNodesResult {
 interface UsePreviewEngineParams {
   captions: Caption[];
   captionSettings: CaptionSettings;
+  /**
+   * 動画タイトル（Issue #211）。描画自体は videoTitleRef から読むが、
+   * 変更でプレビューを再描画させるため値としても受け取る（captionSettings と同じ理由）。
+   */
+  videoTitle: VideoTitleSettings;
+  watermarkOverlay?: WatermarkOverlay;
   mediaItemsRef: MutableRefObject<MediaItem[]>;
   bgmRef: MutableRefObject<AudioTrack | null>;
   narrationsRef: MutableRefObject<NarrationClip[]>;
   captionsRef: MutableRefObject<Caption[]>;
   captionSettingsRef: MutableRefObject<CaptionSettings>;
+  /** 動画タイトル（Issue #211）。キャプションとは別管理で 1 件だけ描画する */
+  videoTitleRef: MutableRefObject<VideoTitleSettings>;
+  watermarkOverlayRef?: MutableRefObject<WatermarkOverlay>;
+  watermarkImageRef?: MutableRefObject<HTMLImageElement | null>;
+  /**
+   * キャプションを描く直前のフレームを保存する先（キャプション設定のミニプレビュー用）。
+   * メインプレビューの canvas を直接転写すると焼き込み済みキャプションと二重になるため、
+   * キャプション抜きの状態をここへ控える。
+   */
+  captionFreeSnapshotRef?: MutableRefObject<CaptionFreeSnapshot>;
   totalDurationRef: MutableRefObject<number>;
   currentTimeRef: MutableRefObject<number>;
   canvasRef: MutableRefObject<HTMLCanvasElement | null>;
@@ -140,6 +195,8 @@ interface UsePreviewEngineParams {
   logInfo: LogFn;
   logWarn: LogFn;
   logDebug: LogFn;
+  /** Issue #209: standard 向け remount 契約。apple-safari では未使用（optional）。 */
+  remountSharedPreviewMedia?: () => Promise<'ready' | 'timeout' | 'cancelled'>;
 }
 
 interface UsePreviewEngineResult {
@@ -202,11 +259,17 @@ const applyPreviewAudioOutputState = (
 export function usePreviewEngine({
   captions,
   captionSettings,
+  videoTitle,
+  watermarkOverlay,
   mediaItemsRef,
   bgmRef,
   narrationsRef,
   captionsRef,
   captionSettingsRef,
+  videoTitleRef,
+  watermarkOverlayRef,
+  watermarkImageRef,
+  captionFreeSnapshotRef,
   totalDurationRef,
   currentTimeRef,
   canvasRef,
@@ -266,6 +329,10 @@ export function usePreviewEngine({
   logWarn,
   logDebug,
 }: UsePreviewEngineParams): UsePreviewEngineResult {
+  // 【Issue #215】export の render loop が実際に描画した最後のタイムライン時刻（未描画は null）。
+  // 映像フレームの投入をこの描画実績へ同期させ、壁時計先行による早期終了を防ぐ。
+  const exportRenderedTimeSecRef = useRef<number | null>(null);
+
   const handleMediaElementLoaded = useCallback(
     (id: string, element: HTMLVideoElement | HTMLImageElement | HTMLAudioElement) => {
       if (element.tagName === 'VIDEO') {
@@ -501,20 +568,28 @@ export function usePreviewEngine({
                 holdFrame = true;
               }
             } else {
-              const targetTime = (activeItem.trimStart || 0) + localTime;
+              const targetTime = resolveVideoSourceTime({ trimStart: activeItem.trimStart || 0, localTime, playbackSpeed: activeItem.playbackSpeed });
+              // プレビュー/エクスポートとも playbackRate を合わせる（export で 1x のままだと seek 連打でカクつく）
+              applyVideoElementPlaybackRate(
+                activeEl,
+                isActivePlaying ? activeItem.playbackSpeed : 1,
+              );
               const isLastTimelineItem = activeIndex === currentItems.length - 1;
               const isNearTimelineEnd =
                 totalDurationRef.current > 0 &&
                 time >= totalDurationRef.current - 0.05;
-              const safeEndTime = (activeItem.trimStart || 0) + Math.max(0, activeItem.duration - 0.001);
+              const safeEndTime = resolveVideoSafeEndSourceTime({ trimStart: activeItem.trimStart || 0, timelineDuration: activeItem.duration, playbackSpeed: activeItem.playbackSpeed, trimEnd: activeItem.trimEnd });
               const shouldForceEndFrameAlign =
                 !isActivePlaying &&
                 isLastTimelineItem &&
                 isNearTimelineEnd;
-              const exportSyncThreshold = getPreviewVideoSyncThreshold(previewPlatformPolicy, {
-                isExporting: _isExporting,
-                hasExportPlayFailure: false,
-              });
+              const exportSyncThreshold = resolveSpeedAwareVideoSyncThresholdSec(
+                getPreviewVideoSyncThreshold(previewPlatformPolicy, {
+                  isExporting: _isExporting,
+                  hasExportPlayFailure: false,
+                }),
+                activeItem.playbackSpeed,
+              );
               const shouldHoldForImageToVideoTransition = shouldHoldFrameForImageToVideoExportTransition({
                 isExporting: _isExporting,
                 isAndroid: platformCapabilities.isAndroid,
@@ -528,6 +603,9 @@ export function usePreviewEngine({
                 syncToleranceSec: EXPORT_IMAGE_TO_VIDEO_STABILIZATION_SYNC_TOLERANCE_SEC,
               });
               const hasExportPlayFailure = _isExporting && !!exportPlayFailedRef.current[activeId];
+              const speedForSync = normalizeVideoPlaybackSpeed(activeItem.playbackSpeed);
+              const rateMatchesSpeed = Math.abs(activeEl.playbackRate - speedForSync) < 0.05;
+              const activeVideoDrift = Math.abs(activeEl.currentTime - targetTime);
               const needsCorrection =
                 _isExporting &&
                 isActivePlaying &&
@@ -535,7 +613,8 @@ export function usePreviewEngine({
                 !activeEl.seeking &&
                 !activeEl.paused &&
                 !hasExportPlayFailure &&
-                Math.abs(activeEl.currentTime - targetTime) > exportSyncThreshold;
+                !(speedForSync > 1 && rateMatchesSpeed && activeVideoDrift <= exportSyncThreshold * 1.5) &&
+                activeVideoDrift > exportSyncThreshold;
 
               if (shouldForceEndFrameAlign && activeEl.readyState >= 1 && !activeEl.seeking) {
                 const endAlignThreshold = 0.0001;
@@ -565,6 +644,8 @@ export function usePreviewEngine({
                 clipLocalTime: localTime,
                 clipDuration: activeItem.duration,
                 trimStart: activeItem.trimStart || 0,
+                playbackSpeed: activeItem.playbackSpeed,
+                trimEnd: activeItem.trimEnd,
                 videoCurrentTime: activeEl.currentTime,
                 videoEnded: activeEl.ended,
                 isExporting: _isExporting,
@@ -631,9 +712,22 @@ export function usePreviewEngine({
         const shouldForceStartClear = isNearTimelineStart && (
           _isExporting || (!isActivePlaying && !isPlayingRef.current)
         );
-        const shouldClearCanvas = shouldForceStartClear
-          || shouldBlackoutFadeTail
-          || (!holdFrame && !shouldHoldAtTimelineEnd && !shouldGuardNearEnd && !shouldGuardAfterFinalize);
+        // 判定は utils/previewCanvasClear.ts に集約（standard フレーバーと共通）。
+        // 終端で停止したまま位置・拡大を編集したとき、終端ガードが黒クリアを止めて
+        // 前フレームが背面に残る不具合があったため、描画対象があるフレームでは
+        // ガードよりクリアを優先する。
+        // ※ apple-safari には Android / post-export の hold 抑止が無いため false 固定。
+        const shouldClearCanvas = shouldClearPreviewCanvas({
+          suppressAndroidPreviewClear: false,
+          suppressPostExportHoldClear: false,
+          forceStartClear: shouldForceStartClear,
+          blackoutFadeTail: shouldBlackoutFadeTail,
+          holdFrame,
+          holdAtTimelineEnd: shouldHoldAtTimelineEnd,
+          guardNearEnd: shouldGuardNearEnd,
+          guardAfterFinalize: shouldGuardAfterFinalize,
+          hasActiveItem: activeIndex !== -1,
+        });
 
         if (shouldClearCanvas) {
           if (totalDurationRef.current > 0 && time >= totalDurationRef.current - 0.5) {
@@ -729,14 +823,22 @@ export function usePreviewEngine({
               });
             if (conf.type === 'video') {
               const videoEl = element as HTMLVideoElement;
-              const targetTime = (conf.trimStart || 0) + localTime;
+              const targetTime = resolveVideoSourceTime({ trimStart: conf.trimStart || 0, localTime, playbackSpeed: conf.playbackSpeed });
+              if (isActivePlaying) {
+                applyVideoElementPlaybackRate(videoEl, conf.playbackSpeed);
+              } else {
+                applyVideoElementPlaybackRate(videoEl, 1);
+              }
               const hasExportPlayFailure = _isExporting && !!exportPlayFailedRef.current[id];
-              const syncThreshold = shouldStabilizeImageToVideoTransition
+              const baseSyncThreshold = shouldStabilizeImageToVideoTransition
                 ? 0.01
                 : getPreviewVideoSyncThreshold(previewPlatformPolicy, {
                   isExporting: _isExporting,
                   hasExportPlayFailure,
                 });
+              const syncThreshold = shouldStabilizeImageToVideoTransition
+                ? baseSyncThreshold
+                : resolveSpeedAwareVideoSyncThresholdSec(baseSyncThreshold, conf.playbackSpeed);
 
               const becameActiveOnThisFrame =
                 isActivePlaying && activeVideoIdRef.current !== id;
@@ -828,6 +930,8 @@ export function usePreviewEngine({
                   clipLocalTime: localTime,
                   clipDuration: conf.duration,
                   trimStart: conf.trimStart || 0,
+                  playbackSpeed: conf.playbackSpeed,
+                  trimEnd: conf.trimEnd,
                   videoCurrentTime: videoEl.currentTime,
                   videoEnded: videoEl.ended,
                   isExporting: _isExporting,
@@ -916,12 +1020,42 @@ export function usePreviewEngine({
                 const scaleFactor = conf.scale || 1.0;
                 const userX = conf.positionX || 0;
                 const userY = conf.positionY || 0;
+                const rotationDeg = normalizeRotation(conf.rotation);
 
-                const baseScale = Math.min(ctx.canvas.width / elemW, ctx.canvas.height / elemH);
+                // 90/270 度回転では素材の縦横が入れ替わるため fit 計算には回転後寸法を使う。
+                const fitDims = resolveRotatedFitDimensions(elemW, elemH, rotationDeg);
+
+                // 縦(9:16)キャンバスは横素材を cover 配置、横(16:9)は従来どおり contain。
+                const baseScale = resolveMediaBaseScale({
+                  canvasWidth: ctx.canvas.width,
+                  canvasHeight: ctx.canvas.height,
+                  elementWidth: fitDims.width,
+                  elementHeight: fitDims.height,
+                  mode: ctx.canvas.height > ctx.canvas.width ? 'cover' : 'contain',
+                });
+                const renderScale = baseScale * scaleFactor;
+                const blurPixels = resolveMediaBlurPixels(
+                  conf.blur,
+                  ctx.canvas.width,
+                  ctx.canvas.height,
+                );
+                const drawSource = blurPixels > 0
+                  ? prepareUniformMediaBlurSource(
+                      element as CanvasImageSource,
+                      elemW,
+                      elemH,
+                      blurPixels,
+                      renderScale,
+                    )
+                  : element as CanvasImageSource;
 
                 ctx.save();
+                ctx.filter = 'none';
                 ctx.translate(ctx.canvas.width / 2 + userX, ctx.canvas.height / 2 + userY);
-                ctx.scale(baseScale * scaleFactor, baseScale * scaleFactor);
+                if (rotationDeg !== 0) {
+                  ctx.rotate((rotationDeg * Math.PI) / 180);
+                }
+                ctx.scale(renderScale, renderScale);
 
                 let alpha = 1.0;
                 let fadeInDur = conf.fadeIn ? (conf.fadeInDuration || 1.0) : 0;
@@ -942,10 +1076,14 @@ export function usePreviewEngine({
                 }
 
                 ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-                ctx.drawImage(element as CanvasImageSource, -elemW / 2, -elemH / 2, elemW, elemH);
-                ctx.restore();
-                ctx.globalAlpha = 1.0;
-                didUpdateCanvas = true;
+                try {
+                  ctx.drawImage(drawSource, -elemW / 2, -elemH / 2, elemW, elemH);
+                  didUpdateCanvas = true;
+                } finally {
+                  ctx.restore();
+                  ctx.filter = 'none';
+                  ctx.globalAlpha = 1.0;
+                }
               }
             }
 
@@ -1112,31 +1250,36 @@ export function usePreviewEngine({
 
         const currentCaptions = captionsRef.current;
         const currentCaptionSettings = captionSettingsRef.current;
+        // キャプション抜きフレームのスナップショット（standard と同じ理由・同じ位置）。
+        // ミニプレビューが焼き込み済みキャプションの上へ重ね描きして二重になるのを防ぐ。
+        if (!_isExporting && captionFreeSnapshotRef) {
+          captureCaptionFreeSnapshot(ctx, captionFreeSnapshotRef.current);
+        }
+
         if (currentCaptionSettings.enabled && currentCaptions.length > 0) {
           const activeCaptions = currentCaptions.filter(
             (c) => isCaptionActiveAtTime(c, time),
           );
           for (const activeCaption of activeCaptions) {
-            // fontSize は 1080p export を基準にした絶対 px (medium = 7.41% of 1080)。
-            // 解像度に応じて captionScale で按分するため、SNS 等で異なるサイズの画面で
-            // 再生されても「フレームに対する文字の比率」は常に同じになる (WYSIWYG)。
+            // fontSize は 1080p export を基準にした絶対 px (medium = 7.41% of 短辺 1080)。
+            // 短辺基準で按分するため、横 16:9 / 縦 9:16 でも文字の見た目比率が揃う (WYSIWYG)。
             // 各段階 ~1.4 倍ずつ拡大する読みやすさ重視のサイズスケール。
             const fontSizeMap = { small: 56, medium: 80, large: 112, xlarge: 148 };
             const effectiveFontSizeKey = activeCaption.overrideFontSize ?? currentCaptionSettings.fontSize;
             const baseFontSize = fontSizeMap[effectiveFontSizeKey];
 
             // プレビューは 720p、エクスポートは 1080p で同じ canvas を使い回すため、
-            // 1080p を基準にスケールしておくと「プレビューで見たまま export される (WYSIWYG)」になる。
-            const CAPTION_REFERENCE_HEIGHT = 1080;
-            const captionScale = Math.max(0.1, ctx.canvas.height / CAPTION_REFERENCE_HEIGHT);
+            // 短辺 1080 を基準にスケールすると「プレビューで見たまま export される (WYSIWYG)」になる。
+            const captionScale = resolveCaptionLayoutScale(ctx.canvas.width, ctx.canvas.height);
             const fontSize = Math.max(1, baseFontSize * captionScale);
 
-            const fontFamilyMap = {
+            const fontFamilyMap: Partial<Record<CaptionFontStyle, string>> = {
               gothic: 'sans-serif',
               mincho: '"游明朝", "Yu Mincho", "ヒラギノ明朝 ProN", "Hiragino Mincho ProN", serif',
             };
             const effectiveFontStyle = activeCaption.overrideFontStyle ?? currentCaptionSettings.fontStyle;
-            const fontFamily = fontFamilyMap[effectiveFontStyle];
+            // 拡張フォント（standard 限定機能）の値を含むプロジェクトでも描画不能にならないよう sans-serif へフォールバック
+            const fontFamily = fontFamilyMap[effectiveFontStyle] ?? 'sans-serif';
 
             const effectivePosition = activeCaption.overridePosition ?? currentCaptionSettings.position;
             const padding = 50 * captionScale;
@@ -1145,6 +1288,9 @@ export function usePreviewEngine({
               y = padding + fontSize / 2;
             } else if (effectivePosition === 'center') {
               y = ctx.canvas.height / 2;
+            } else if (isPortraitCanvas(ctx.canvas.width, ctx.canvas.height)) {
+              // 縦画面は端寄りだと字幕が下すぎて見づらいため、既定をやや上へ
+              y = (ctx.canvas.height * CAPTION_PORTRAIT_BOTTOM_Y_PERCENT) / 100;
             } else {
               y = ctx.canvas.height - padding - fontSize / 2;
             }
@@ -1184,9 +1330,11 @@ export function usePreviewEngine({
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
 
+            // 個別値が未設定の項目だけ一括設定へフォールバックする。
+            const glyphStyle = resolveCaptionGlyphStyle(activeCaption, currentCaptionSettings);
             // strokeWidth / blur も fontSize と同じスケールで縮小し、プレビュー/export で太さの比率を保つ。
-            const scaledStrokeWidth = Math.max(0, currentCaptionSettings.strokeWidth * captionScale);
-            const blurStrength = Math.max(0, currentCaptionSettings.blur * captionScale);
+            const scaledStrokeWidth = glyphStyle.strokeWidth * captionScale;
+            const blurStrength = glyphStyle.blur * captionScale;
             const centerX = ctx.canvas.width / 2;
 
             // フェード時の輪郭残りを防ぐため、stroke+fill を 1 枚のオフスクリーン Canvas に
@@ -1194,12 +1342,36 @@ export function usePreviewEngine({
             const glyphCanvas = createCaptionGlyphCanvas({
               text: activeCaption.text,
               font: `bold ${fontSize}px ${fontFamily}`,
-              fillColor: currentCaptionSettings.fontColor,
-              strokeColor: currentCaptionSettings.strokeColor,
+              fillColor: glyphStyle.fontColor,
+              strokeColor: glyphStyle.strokeColor,
               strokeWidth: scaledStrokeWidth,
             });
             const glyphW = glyphCanvas.width;
             const glyphH = glyphCanvas.height;
+
+            // 背景帯は文字の下に敷く（個別 override > 一括設定。既定 OFF）
+            const backgroundStyle = resolveCaptionBackgroundStyle(
+              activeCaption,
+              currentCaptionSettings,
+            );
+            if (
+              drawCaptionBackgroundBand(ctx, {
+                centerX,
+                centerY: y,
+                glyphWidth: glyphW,
+                glyphHeight: glyphH,
+                fontSize,
+                fadeAlpha: alpha,
+                backgroundEnabled: backgroundStyle.backgroundEnabled,
+                backgroundColor: backgroundStyle.backgroundColor,
+                backgroundOpacity: backgroundStyle.backgroundOpacity,
+                backgroundRadius: backgroundStyle.backgroundRadius,
+                layoutScale: captionScale,
+              })
+            ) {
+              didUpdateCanvas = true;
+            }
+
             const drawGlyphAt = (cx: number, cy: number, localAlpha: number) => {
               const clamped = Math.max(0, Math.min(1, localAlpha));
               if (clamped <= 0) return;
@@ -1245,6 +1417,29 @@ export function usePreviewEngine({
             ctx.filter = blurStrength > 0 ? `blur(${blurStrength}px)` : 'none';
             drawGlyphAt(centerX, y, 1);
             ctx.restore();
+          }
+        }
+
+        // === 動画タイトル描画（Issue #211・キャプションとは別管理） ===
+        // 描画は utils/videoTitle.ts の共通実装を standard フレーバーと共有する。
+        // 拡張フォント値（standard 限定）はキャプションと同様に sans-serif へフォールバックする。
+        if (drawVideoTitleFrame(ctx, videoTitleRef.current, time, {
+          useBlurFallback: previewPlatformPolicy.needsCaptionBlurFallback,
+        })) {
+          didUpdateCanvas = true;
+        }
+        if (drawWatermarkOverlayFrame(
+          ctx,
+          watermarkOverlayRef?.current ?? watermarkOverlay,
+          watermarkImageRef?.current,
+          time,
+        )) {
+          didUpdateCanvas = true;
+        }
+        {
+          const badgeItem = activeIndex >= 0 ? currentItems[activeIndex] : null;
+          if (badgeItem?.type === 'video' && drawSpeedBadgeFrame(ctx, badgeItem)) {
+            didUpdateCanvas = true;
           }
         }
 
@@ -1505,7 +1700,9 @@ export function usePreviewEngine({
         return false;
       }
     },
-    [captions, captionSettings, ensureAudioNodeForElement, logInfo, platformCapabilities, previewPlatformPolicy],
+    // videoTitle も依存に含める。含めないと renderFrame が再生成されず、
+    // 停止中のプレビューへタイトル変更がリアルタイム反映されない（キャプションと同じ扱い）
+    [captions, captionSettings, videoTitle, watermarkOverlay, ensureAudioNodeForElement, logInfo, platformCapabilities, previewPlatformPolicy],
   );
 
   const handleSeeked = useCallback(() => {
@@ -1523,6 +1720,7 @@ export function usePreviewEngine({
   }, [currentTimeRef, isPlayingRef, isSeekPlaybackPreparingRef, isSeekingRef, renderFrame]);
 
   const stopAll = useCallback(() => {
+    exportRenderedTimeSecRef.current = null;
     logDebug('SYSTEM', 'stopAll呼び出し', { previousLoopId: loopIdRef.current, isPlayingRef: isPlayingRef.current });
 
     loopIdRef.current += 1;
@@ -1701,7 +1899,7 @@ export function usePreviewEngine({
                 try { videoEl.load(); } catch { /* ignore */ }
               }
               if (videoEl.readyState >= 1 && !videoEl.seeking) {
-                const targetTime = (lastItem.trimStart || 0) + Math.max(0, lastItem.duration - 0.001);
+                const targetTime = resolveVideoSafeEndSourceTime({ trimStart: lastItem.trimStart || 0, timelineDuration: lastItem.duration, playbackSpeed: lastItem.playbackSpeed, trimEnd: lastItem.trimEnd });
                 const endAlignThreshold = 0.0001;
                 const drift = Math.abs(videoEl.currentTime - targetTime);
                 const isAhead = videoEl.currentTime > targetTime + endAlignThreshold;
@@ -1844,6 +2042,12 @@ export function usePreviewEngine({
       setCurrentTime(clampedElapsed);
       currentTimeRef.current = clampedElapsed;
       renderFrame(clampedElapsed, true, isExportMode);
+      // 【Issue #215】実際に描画できた時刻を export へ公開する。
+      // export のフレーム投入をこの描画実績に同期させ、rAF が 30fps を割り込んだときに
+      // 未描画時刻のフレームまで複製投入して映像だけ早く終わるのを防ぐ。
+      if (isExportMode) {
+        exportRenderedTimeSecRef.current = clampedElapsed;
+      }
       reqIdRef.current = requestAnimationFrame(() => loop(isExportMode, myLoopId));
     },
     [
@@ -2310,8 +2514,19 @@ export function usePreviewEngine({
           const firstVideo = mediaElementsRef.current[firstItem.id] as HTMLVideoElement | undefined;
           if (firstVideo) {
             const targetTime = firstItem.trimStart || 0;
+            // エクスポート等で active video を終端まで再生した直後は要素が ended（readyState 高・
+            // currentTime≒尺末）で残る。この位置から先頭へ巻き戻すと逆方向シークが settle せず、
+            // preflight 早期判定→ループ側の毎フレーム再シークで黒フレーム点滅を起こす（Issue #209）。
+            // ended（または target を大きく超えた位置）で残っている場合は load() で decoder を
+            // 一度クリーンにリセットしてから warmup シークを待たせる。0.5s は通常の warmup シーク幅を
+            // 超える明らかな取り残しだけを対象にするための余裕。
+            const STRANDED_SEEK_RESET_THRESHOLD_SEC = 0.5;
+            const shouldResetStrandedVideo =
+              firstVideo.readyState === 0
+              || firstVideo.ended
+              || firstVideo.currentTime > targetTime + STRANDED_SEEK_RESET_THRESHOLD_SEC;
             try {
-              if (firstVideo.readyState === 0) {
+              if (shouldResetStrandedVideo) {
                 firstVideo.load();
               }
               if (Math.abs(firstVideo.currentTime - targetTime) > 0.01) {
@@ -2371,7 +2586,7 @@ export function usePreviewEngine({
               const videoEl = mediaElementsRef.current[item.id] as HTMLVideoElement;
               if (videoEl) {
                 const localTime = fromTime - t;
-                const targetTime = (item.trimStart || 0) + localTime;
+                const targetTime = resolveVideoSourceTime({ trimStart: item.trimStart || 0, localTime, playbackSpeed: item.playbackSpeed });
                 videoEl.currentTime = targetTime;
                 activeVideoIdRef.current = item.id;
                 activeVideoElForBundledStart = videoEl;
@@ -2466,8 +2681,19 @@ export function usePreviewEngine({
             narrations: narrationsRef.current,
             totalDuration: totalDurationRef.current,
             getPlaybackTimeSec: () => currentTimeRef.current,
+            // 【Issue #215】実描画済み時刻をフレーム番号へ換算して返し、
+            // 映像フレームの投入を描画実績へ同期させる（未描画は null）。
+            getRenderedVideoFrameIndex: () => {
+              const rendered = exportRenderedTimeSecRef.current;
+              if (rendered === null || !Number.isFinite(rendered) || rendered < 0) return null;
+              return Math.floor(rendered * FPS);
+            },
+            // Apple Safari は v5.3 相当の出力を維持し、PC/Android 向けのポスターを混入させない。
+            coverArtJpegDataUrl: null,
             onPreparationStepChange: setExportPreparationStep,
             onAudioPreRenderComplete: () => {
+              // 【Issue #215】実描画実績は loop 開始時点から数え直す。
+              exportRenderedTimeSecRef.current = null;
               startTimeRef.current = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - fromTime * 1000;
               loop(isExportMode, myLoopId);
             },

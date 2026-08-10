@@ -1,4 +1,13 @@
 /**
+ * ==================== 凍結（FROZEN / LEGACY） ====================
+ * このファイルはランタイムでは使用されていない。standard / apple-safari の
+ * フレーバー分離時に src/flavors/<flavor>/ 配下へフォーク済みで、現在は
+ * PreviewRuntime の契約型（typeof 参照）とテストからのみ参照される。
+ * 動作を変更したい場合はここではなく、対象フレーバーの
+ * src/flavors/standard/... または src/flavors/apple-safari/... を編集すること。
+ * ================================================================
+ */
+/**
  * @file previewPlatform.ts
  * @description プレビュー再生に関わるブラウザ差分ポリシーを集約する utility。
  * `TurtleVideo.tsx` 側では個別の iOS 判定を持たず、このポリシーを参照して
@@ -7,6 +16,7 @@
 
 import type { PlatformCapabilities } from './platform';
 import { resolveIosSafariSingleMixedAudio } from './iosSafariAudio';
+import { resolveVideoSafeEndSourceTime } from './playbackSpeed';
 
 export interface PreviewPlatformPolicy {
   previewSyncThresholdSec: number;
@@ -60,6 +70,8 @@ export interface VideoClipEndGuardOptions {
   clipLocalTime: number;
   clipDuration: number;
   trimStart: number;
+  playbackSpeed?: number;
+  trimEnd?: number;
   videoCurrentTime: number;
   videoEnded: boolean;
   isExporting?: boolean;
@@ -495,7 +507,12 @@ export function shouldHoldVideoFrameAtClipEnd(
     return false;
   }
 
-  const safeClipEndTime = options.trimStart + Math.max(0, clipDuration - 0.001);
+  const safeClipEndTime = resolveVideoSafeEndSourceTime({
+    trimStart: options.trimStart,
+    timelineDuration: clipDuration,
+    playbackSpeed: options.playbackSpeed,
+    trimEnd: options.trimEnd,
+  });
   // PC / Android export では、途中クリップ終端の hold が
   // requestAnimationFrame ベースの export 時刻停止を誘発しやすい。
   // ただし video -> video 境界だけは、切替瞬間の単発黒フレームを避けるため

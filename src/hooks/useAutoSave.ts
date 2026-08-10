@@ -1,6 +1,8 @@
 /**
  * @file useAutoSave.ts
  * @author Turtle Village
+ * @copyright Copyright (C) 2026 safubuki (Turtle Village)
+ * @license GPL-3.0-or-later
  * @description 自動保存機能を提供するカスタムフック。設定に応じた間隔で自動保存を実行する。
  */
 
@@ -11,6 +13,8 @@ import { useCaptionStore } from '../stores/captionStore';
 import { useProjectStore } from '../stores/projectStore';
 import { useUIStore } from '../stores/uiStore';
 import { useLogStore } from '../stores/logStore';
+import { useCanvasStore } from '../stores/canvasStore';
+import { useOverlayStore } from '../stores/overlayStore';
 
 /** 自動保存間隔の設定キー */
 export const AUTO_SAVE_INTERVAL_KEY = 'turtle-video-auto-save-interval';
@@ -87,14 +91,26 @@ export function useAutoSave() {
   
   // ストアからデータを取得
   const mediaItems = useMediaStore((s) => s.mediaItems);
+  const projectPosterMode = useMediaStore((s) => s.projectPosterMode);
+  const projectPosterTimelineTime = useMediaStore((s) => s.projectPosterTimelineTime);
+  const projectPosterAspectRatio = useMediaStore((s) => s.projectPosterAspectRatio);
+  // dataUrl は大きいのでハッシュは mode/time のみ（内容変更は set 時に mode/time も変わる）
   const isClipsLocked = useMediaStore((s) => s.isClipsLocked);
   const bgm = useAudioStore((s) => s.bgm);
   const isBgmLocked = useAudioStore((s) => s.isBgmLocked);
+  const bgmClips = useAudioStore((s) => s.bgmClips);
+  const bgmAutoAdjustToTimeline = useAudioStore((s) => s.bgmAutoAdjustToTimeline);
   const narrations = useAudioStore((s) => s.narrations);
   const isNarrationLocked = useAudioStore((s) => s.isNarrationLocked);
   const captions = useCaptionStore((s) => s.captions);
   const captionSettings = useCaptionStore((s) => s.settings);
   const isCaptionsLocked = useCaptionStore((s) => s.isLocked);
+  // 動画タイトル（Issue #211）。キャプションとは別管理なので個別に変更検知へ含める
+  const videoTitle = useCaptionStore((s) => s.title);
+  const watermarkOverlay = useOverlayStore((s) => s.watermark);
+  const endrollOverlay = useOverlayStore((s) => s.endroll);
+  // 出力の向き（プロジェクトごとに保持）。変更で自動保存が走るよう変更検知に含める。
+  const aspectRatio = useCanvasStore((s) => s.aspectRatio);
   
   // エクスポート中かどうか
   const isProcessing = useUIStore((s) => s.isProcessing);
@@ -129,9 +145,22 @@ export function useAutoSave() {
         m.scale,
         m.positionX,
         m.positionY,
+        m.rotation ?? 0,
+        m.blur ?? 0,
         m.isTransformOpen,
         m.isLocked,
+        m.transitionToNext ? `${m.transitionToNext.type}@${m.transitionToNext.duration}` : '',
+        m.thumbnailMode ?? 'auto',
+        m.thumbnailSourceTime ?? '',
+        m.playbackSpeed ?? 1,
+        m.showSpeedBadge ? 1 : 0,
+        m.speedBadgeLabelStyle ?? 'ja',
+        m.speedBadgePositionX ?? '',
+        m.speedBadgePositionY ?? '',
       ].join(':')).join(','),
+      projectPosterMode,
+      projectPosterTimelineTime,
+      projectPosterAspectRatio,
       bgm ? [
         bgm.file?.name ?? '',
         bgm.url,
@@ -146,6 +175,23 @@ export function useAutoSave() {
         bgm.duration,
         bgm.isAi,
       ].join(':') : 'none',
+      bgmClips.length,
+      bgmAutoAdjustToTimeline ? '1' : '0',
+      bgmClips.map((n) => [
+        n.id,
+        n.file?.name ?? '',
+        n.url,
+        n.startTime,
+        n.volume,
+        n.isMuted,
+        n.duration,
+        n.trimStart,
+        n.trimEnd,
+        n.fadeIn ?? false,
+        n.fadeOut ?? false,
+        n.fadeInDuration ?? '',
+        n.fadeOutDuration ?? '',
+      ].join(':')).join(','),
       narrations.length,
       narrations.map((n) => [
         n.id,
@@ -163,6 +209,7 @@ export function useAutoSave() {
         n.aiScript ?? '',
         n.aiVoice ?? '',
         n.aiVoiceStyle ?? '',
+        n.aiNarrationScene ?? '',
       ].join(':')).join(','),
       captions.length,
       captions.map((c) => [
@@ -177,28 +224,97 @@ export function useAutoSave() {
         c.overridePosition ?? '',
         c.overrideFontStyle ?? '',
         c.overrideFontSize ?? '',
+        c.overrideFontColor ?? '',
+        c.overrideStrokeColor ?? '',
+        c.overrideStrokeWidth ?? '',
+        c.overrideBlur ?? '',
+        c.overrideBackgroundEnabled ?? '',
+        c.overrideBackgroundColor ?? '',
+        c.overrideBackgroundOpacity ?? '',
+        c.overrideBackgroundRadius ?? '',
         c.overrideFadeIn ?? '',
         c.overrideFadeOut ?? '',
         c.overrideFadeInDuration ?? '',
         c.overrideFadeOutDuration ?? '',
+        c.overrideFontSizeCustom ?? '',
+        c.overridePositionCustom
+          ? `${c.overridePositionCustom.x},${c.overridePositionCustom.y}`
+          : '',
+        c.sequentialFadeMode ?? '',
+        c.sequentialGapSec ?? '',
       ].join(':')).join(','),
       JSON.stringify(captionSettings),
+      JSON.stringify(videoTitle),
+      JSON.stringify({
+        enabled: watermarkOverlay.enabled,
+        scope: watermarkOverlay.scope,
+        fileName: watermarkOverlay.file?.name ?? '',
+        fileSize: watermarkOverlay.file?.size ?? 0,
+        fileLastModified: watermarkOverlay.file?.lastModified ?? 0,
+        startTime: watermarkOverlay.startTime,
+        endTime: watermarkOverlay.endTime,
+        positionX: watermarkOverlay.positionX,
+        positionY: watermarkOverlay.positionY,
+        size: watermarkOverlay.size,
+        opacity: watermarkOverlay.opacity,
+        rotation: watermarkOverlay.rotation,
+        mask: watermarkOverlay.mask,
+        maskSize: watermarkOverlay.maskSize,
+        feather: watermarkOverlay.feather,
+        fadeIn: watermarkOverlay.fadeIn,
+        fadeOut: watermarkOverlay.fadeOut,
+        fadeInDuration: watermarkOverlay.fadeInDuration,
+        fadeOutDuration: watermarkOverlay.fadeOutDuration,
+      }),
+      // エンドロールもハッシュに含める。漏らすと「設定したのに保存されない」バグになる
+      JSON.stringify({
+        enabled: endrollOverlay.enabled,
+        fileName: endrollOverlay.file?.name ?? '',
+        fileSize: endrollOverlay.file?.size ?? 0,
+        fileLastModified: endrollOverlay.file?.lastModified ?? 0,
+        durationSec: endrollOverlay.durationSec,
+        backgroundMode: endrollOverlay.backgroundMode,
+        backgroundColor: endrollOverlay.backgroundColor,
+        bgmFadeOut: endrollOverlay.bgmFadeOut,
+        positionX: endrollOverlay.positionX,
+        positionY: endrollOverlay.positionY,
+        size: endrollOverlay.size,
+        opacity: endrollOverlay.opacity,
+        rotation: endrollOverlay.rotation,
+        mask: endrollOverlay.mask,
+        maskSize: endrollOverlay.maskSize,
+        feather: endrollOverlay.feather,
+        fadeIn: endrollOverlay.fadeIn,
+        fadeOut: endrollOverlay.fadeOut,
+        fadeInDuration: endrollOverlay.fadeInDuration,
+        fadeOutDuration: endrollOverlay.fadeOutDuration,
+      }),
       isClipsLocked,
       isBgmLocked,
       isNarrationLocked,
       isCaptionsLocked,
+      aspectRatio,
     ];
     return parts.join('|');
   }, [
     mediaItems,
+    projectPosterMode,
+    projectPosterTimelineTime,
+    projectPosterAspectRatio,
     bgm,
+    bgmClips,
+    bgmAutoAdjustToTimeline,
     narrations,
     captions,
     captionSettings,
+    videoTitle,
+    watermarkOverlay,
+    endrollOverlay,
     isClipsLocked,
     isBgmLocked,
     isNarrationLocked,
     isCaptionsLocked,
+    aspectRatio,
   ]);
   
   /**
@@ -221,8 +337,17 @@ export function useAutoSave() {
       return 'skipped-nochange';
     }
     
-    // データがない場合はスキップ
-    if (mediaItems.length === 0 && !bgm && narrations.length === 0 && captions.length === 0) {
+    // データがない場合はスキップ。
+    // 動画タイトル（Issue #211）だけが入力されている状態も「中身あり」として扱う
+    if (
+      mediaItems.length === 0 &&
+      !bgm &&
+      bgmClips.length === 0 &&
+      narrations.length === 0 &&
+      captions.length === 0 &&
+      videoTitle.text.trim().length === 0 &&
+      !(watermarkOverlay.file instanceof File)
+    ) {
       return 'skipped-empty';
     }
     
@@ -235,7 +360,8 @@ export function useAutoSave() {
       isNarrationLocked,
       captions,
       captionSettings,
-      isCaptionsLocked
+      isCaptionsLocked,
+      bgmClips
     );
 
     if (!saved) {
@@ -260,10 +386,13 @@ export function useAutoSave() {
     isClipsLocked,
     bgm,
     isBgmLocked,
+    bgmClips,
     narrations,
     isNarrationLocked,
     captions,
     captionSettings,
+    videoTitle,
+    watermarkOverlay,
     isCaptionsLocked,
     saveProjectAuto,
   ]);

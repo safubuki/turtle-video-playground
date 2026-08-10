@@ -1,13 +1,30 @@
 /**
  * @file BgmSection.tsx
  * @author Turtle Village
+ * @copyright Copyright (C) 2026 safubuki (Turtle Village)
+ * @license GPL-3.0-or-later
  * @description BGM（バックグラウンドミュージック）のアップロード、音量調整、フェード設定、削除を行うセクションコンポーネント。
  */
 import React, { useState, useCallback, useEffect, useRef } from 'react';
-import { Upload, Lock, Unlock, Music, Volume2, Timer, ChevronDown, ChevronRight, RefreshCw, CircleHelp, Trash2 } from 'lucide-react';
-import type { AudioTrack } from '../../types';
+import {
+  Upload,
+  Lock,
+  Unlock,
+  Music,
+  Volume2,
+  Timer,
+  ChevronDown,
+  ChevronRight,
+  RefreshCw,
+  CircleHelp,
+  Trash2,
+} from 'lucide-react';
+import type { AudioTrack, BgmClip } from '../../types';
 import { getAudioUploadAccept } from '../../utils/platform';
 import { SwipeProtectedSlider } from '../SwipeProtectedSlider';
+import NumericSliderField from '../common/NumericSliderField';
+import { usePlatformCapabilities } from '../../app/PlatformCapabilitiesContext';
+import BgmClipList from './BgmClipList';
 
 interface BgmSectionProps {
   bgm: AudioTrack | null;
@@ -25,6 +42,13 @@ interface BgmSectionProps {
   onUpdateFadeOutDuration: (duration: number) => void;
   formatTime: (seconds: number) => string;
   onOpenHelp: () => void;
+  // 複数 BGM（standard フレーバー限定）
+  bgmClips: BgmClip[];
+  currentTime: number;
+  onAddBgmClips: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onBeforeBgmClipEdit: (reason: string) => void;
+  /** 連続値スライダー用。プレビューを止めずに反映する（BgmClipList の説明を参照） */
+  onBeforeBgmClipContinuousEdit: (reason: string) => void;
 }
 
 /**
@@ -46,10 +70,21 @@ const BgmSection: React.FC<BgmSectionProps> = ({
   onUpdateFadeOutDuration,
   formatTime,
   onOpenHelp,
+  bgmClips,
+  currentTime,
+  onAddBgmClips,
+  onBeforeBgmClipEdit,
+  onBeforeBgmClipContinuousEdit,
 }) => {
-  const [isOpen, setIsOpen] = useState(true);
+  // 初期表示は閉じた状態。BGM 追加時のみ後続の useEffect で開く。
+  const [isOpen, setIsOpen] = useState(false);
   const prevBgmUrlRef = useRef<string | null>(bgm?.url ?? null);
+  const prevBgmClipCountRef = useRef(bgmClips.length);
   const audioFileAccept = getAudioUploadAccept();
+  // 複数 BGM は standard フレーバー（Android/PC）限定。iOS Safari は従来の単一 BGM UI を維持する。
+  const { isIosSafari } = usePlatformCapabilities();
+  const isMultiBgm = !isIosSafari;
+  const bgmItemCount = isMultiBgm ? bgmClips.length : bgm ? 1 : 0;
 
   // スワイプ保護用ハンドラ
   const handleStartPointChange = useCallback(
@@ -73,6 +108,14 @@ const BgmSection: React.FC<BgmSectionProps> = ({
     prevBgmUrlRef.current = currentBgmUrl;
   }, [bgm?.url]);
 
+  // BGM クリップが追加されたらセクションを開く
+  useEffect(() => {
+    if (bgmClips.length > prevBgmClipCountRef.current) {
+      setIsOpen(true);
+    }
+    prevBgmClipCountRef.current = bgmClips.length;
+  }, [bgmClips.length]);
+
   return (
     <section className="bg-gray-900 rounded-2xl border border-gray-800 overflow-hidden shadow-xl">
       <div
@@ -85,6 +128,11 @@ const BgmSection: React.FC<BgmSectionProps> = ({
             2
           </span>
           <span>BGM</span>
+          {bgmItemCount > 0 && (
+            <span className="text-[10px] md:text-xs text-purple-300 font-normal ml-1">
+              ({bgmItemCount}件)
+            </span>
+          )}
           <button
             onClick={(e) => {
               e.stopPropagation();
@@ -113,14 +161,28 @@ const BgmSection: React.FC<BgmSectionProps> = ({
             <input
               type="file"
               accept={audioFileAccept}
+              multiple={isMultiBgm}
               className="hidden"
-              onChange={onBgmUpload}
+              onChange={isMultiBgm ? onAddBgmClips : onBgmUpload}
               disabled={isBgmLocked}
             />
           </label>
         </div>
       </div>
-      {isOpen && bgm && (
+      {/* 複数 BGM クリップリスト（standard フレーバー限定） */}
+      {isOpen && isMultiBgm && (
+        <BgmClipList
+          clips={bgmClips}
+          isLocked={isBgmLocked}
+          totalDuration={totalDuration}
+          currentTime={currentTime}
+          formatTime={formatTime}
+          onBeforeEdit={onBeforeBgmClipEdit}
+          onBeforeContinuousEdit={onBeforeBgmClipContinuousEdit}
+        />
+      )}
+      {/* レガシー単一 BGM UI（iOS Safari 用。standard ではクリップへ自動移行されるため通常表示されない） */}
+      {isOpen && !isMultiBgm && bgm && (
         <div className="p-4 bg-purple-900/10 border border-purple-500/20 m-3 rounded-xl space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-purple-200 text-xs md:text-sm font-medium truncate min-w-0">
@@ -142,70 +204,55 @@ const BgmSection: React.FC<BgmSectionProps> = ({
               <span>開始位置 (頭出し): {formatTime(bgm.startPoint)}</span>
               <span>長さ: {formatTime(bgm.duration)}</span>
             </div>
-            <div className="flex items-center gap-2">
-              <SwipeProtectedSlider
-                min={0}
-                max={bgm.duration}
-                step={0.1}
-                value={bgm.startPoint}
-                onChange={handleStartPointChange}
-                disabled={isBgmLocked}
-                className="flex-1 accent-purple-500 h-1 bg-gray-700 rounded appearance-none cursor-pointer disabled:opacity-50"
-              />
-              <input
-                type="number"
-                min="0"
-                max={bgm.duration}
-                step="0.1"
-                value={bgm.startPoint}
-                onChange={(e) => onUpdateStartPoint(e.target.value)}
-                disabled={isBgmLocked}
-                className="w-16 md:w-20 bg-gray-700 border border-gray-600 rounded px-1 text-[10px] md:text-xs text-right focus:outline-none focus:border-purple-500 disabled:opacity-50"
-              />
-              <span className="text-[10px] md:text-xs text-gray-500">秒</span>
-            </div>
+            <NumericSliderField
+              ariaLabel="BGMの開始位置（頭出し）"
+              min={0}
+              max={bgm.duration}
+              step={0.1}
+              value={bgm.startPoint}
+              onChange={handleStartPointChange}
+              disabled={isBgmLocked}
+              unit="秒"
+              sliderClassName="flex-1 min-w-0 accent-purple-500 h-1 bg-gray-700 rounded appearance-none cursor-pointer disabled:opacity-50"
+              inputClassName="w-16 md:w-20 focus:border-purple-500"
+            />
           </div>
           <div className="bg-purple-900/30 p-2 lg:p-3 rounded border border-purple-500/30 space-y-1">
             <div className="flex items-center gap-2 text-[10px] md:text-xs text-purple-200">
               <Timer className="w-3 h-3" />
               <span>開始タイミング (遅延): {formatTime(bgm.delay || 0)}</span>
             </div>
-            <div className="flex items-center gap-2">
-              <SwipeProtectedSlider
-                min={0}
-                max={totalDuration}
-                step={0.5}
-                value={bgm.delay || 0}
-                onChange={handleDelayChange}
-                disabled={isBgmLocked}
-                className="flex-1 accent-purple-400 h-1 bg-gray-700 rounded appearance-none cursor-pointer disabled:opacity-50"
-              />
-              <input
-                type="number"
-                min="0"
-                max={totalDuration}
-                step="0.5"
-                value={bgm.delay || 0}
-                onChange={(e) => onUpdateDelay(e.target.value)}
-                disabled={isBgmLocked}
-                className="w-16 md:w-20 bg-gray-700 border border-gray-600 rounded px-1 text-[10px] md:text-xs text-right focus:outline-none focus:border-purple-400 disabled:opacity-50"
-              />
-              <span className="text-[10px] md:text-xs text-gray-500">秒</span>
-            </div>
+            <NumericSliderField
+              ariaLabel="BGMの開始タイミング（遅延）"
+              min={0}
+              max={totalDuration}
+              step={0.5}
+              value={bgm.delay || 0}
+              onChange={handleDelayChange}
+              disabled={isBgmLocked}
+              unit="秒"
+              sliderClassName="flex-1 min-w-0 accent-purple-400 h-1 bg-gray-700 rounded appearance-none cursor-pointer disabled:opacity-50"
+              inputClassName="w-16 md:w-20 focus:border-purple-400"
+            />
           </div>
           {/* 音量コントロール */}
           <div className="bg-gray-800/50 p-2 rounded-lg flex items-center gap-2">
             <Volume2 className="w-3 h-3 text-gray-400" />
-            <SwipeProtectedSlider
+            <NumericSliderField
+              ariaLabel="BGMの音量"
               min={0}
               max={2.5}
               step={0.05}
               value={bgm.volume}
               onChange={handleVolumeChange}
               disabled={isBgmLocked}
-              className={`flex-1 accent-purple-500 h-1 bg-gray-600 rounded appearance-none disabled:opacity-50 ${isBgmLocked ? '' : 'cursor-pointer'}`}
+              hideInput
+              className="flex-1 min-w-0"
+              sliderClassName={`flex-1 min-w-0 accent-purple-500 h-1 bg-gray-600 rounded appearance-none disabled:opacity-50 ${isBgmLocked ? '' : 'cursor-pointer'}`}
             />
-            <span className="text-[10px] md:text-xs text-gray-400 w-10 text-right">{Math.round(bgm.volume * 100)}%</span>
+            <span className="text-[10px] md:text-xs text-gray-400 w-10 text-right shrink-0">
+              {Math.round(bgm.volume * 100)}%
+            </span>
             <button
               onClick={() => onUpdateVolume('1')}
               disabled={isBgmLocked}
@@ -244,7 +291,11 @@ const BgmSection: React.FC<BgmSectionProps> = ({
                 disabled={isBgmLocked || !bgm.fadeIn}
                 className={`flex-1 accent-purple-500 h-1 bg-gray-600 rounded appearance-none disabled:opacity-50 disabled:cursor-default disabled:bg-gray-800 disabled:accent-gray-700 ${isBgmLocked || !bgm.fadeIn ? '' : 'cursor-pointer'}`}
               />
-              <span className={`w-8 text-right whitespace-nowrap ${isBgmLocked || !bgm.fadeIn ? 'text-gray-600' : 'text-gray-400'}`}>{bgm.fadeInDuration}秒</span>
+              <span
+                className={`w-8 text-right whitespace-nowrap ${isBgmLocked || !bgm.fadeIn ? 'text-gray-600' : 'text-gray-400'}`}
+              >
+                {bgm.fadeInDuration}秒
+              </span>
             </div>
 
             {/* フェードアウト */}
@@ -273,7 +324,11 @@ const BgmSection: React.FC<BgmSectionProps> = ({
                 disabled={isBgmLocked || !bgm.fadeOut}
                 className={`flex-1 accent-purple-500 h-1 bg-gray-600 rounded appearance-none disabled:opacity-50 disabled:cursor-default disabled:bg-gray-800 disabled:accent-gray-700 ${isBgmLocked || !bgm.fadeOut ? '' : 'cursor-pointer'}`}
               />
-              <span className={`w-8 text-right whitespace-nowrap ${isBgmLocked || !bgm.fadeOut ? 'text-gray-600' : 'text-gray-400'}`}>{bgm.fadeOutDuration}秒</span>
+              <span
+                className={`w-8 text-right whitespace-nowrap ${isBgmLocked || !bgm.fadeOut ? 'text-gray-600' : 'text-gray-400'}`}
+              >
+                {bgm.fadeOutDuration}秒
+              </span>
             </div>
           </div>
         </div>

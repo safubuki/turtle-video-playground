@@ -18,6 +18,8 @@ export type {
   SerializedCaption,
   SerializedMediaItem,
   SerializedNarrationClip,
+  SerializedWatermarkOverlay,
+  SerializedEndrollOverlay,
 } from '../utils/indexedDB';
 
 export interface ProjectPersistenceAdapter {

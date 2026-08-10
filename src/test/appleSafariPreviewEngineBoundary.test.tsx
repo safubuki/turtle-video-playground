@@ -16,6 +16,7 @@ import type {
   NarrationClip,
 } from '../types';
 import type { PlatformCapabilities } from '../utils/platform';
+import { DEFAULT_VIDEO_TITLE_SETTINGS } from '../utils/videoTitle';
 
 function createCapabilities(
   overrides: Partial<PlatformCapabilities> = {},
@@ -165,6 +166,7 @@ function createMockCanvasContext() {
     translate: vi.fn(),
     scale: vi.fn(),
     globalAlpha: 1,
+    filter: 'none',
     fillStyle: '#000000',
   } as unknown as CanvasRenderingContext2D;
 }
@@ -210,6 +212,8 @@ describe('apple-safari preview engine boundary kick', () => {
         narrationsRef: createRef<NarrationClip[]>([]),
         captionsRef: createRef<Caption[]>([]),
         captionSettingsRef: createRef({ enabled: false } as unknown as CaptionSettings),
+        videoTitle: DEFAULT_VIDEO_TITLE_SETTINGS,
+        videoTitleRef: createRef(DEFAULT_VIDEO_TITLE_SETTINGS),
         totalDurationRef: createRef(totalDuration),
         currentTimeRef: createRef(0),
         canvasRef: createRef({
@@ -279,6 +283,32 @@ describe('apple-safari preview engine boundary kick', () => {
 
     return { canvasContext, hook, logInfo, logWarn, activeVideoIdRef, play, pause };
   }
+
+  it('Apple Safariの画像ぼかしはfilterに依存せず素材内を平均化し、後続描画へ漏らさない', () => {
+    const imageItem = createImageItem({ id: 'blurred-image', blur: 15, duration: 2 });
+    const imageElement = {
+      tagName: 'IMG',
+      complete: true,
+      naturalWidth: 1920,
+      naturalHeight: 1080,
+    } as unknown as HTMLImageElement;
+    const { canvasContext, hook } = setupRenderFrameHarness({
+      mediaItems: [imageItem],
+      mediaElements: { [imageItem.id]: imageElement } as MediaElementsRef,
+    });
+    let sourceAtDraw: CanvasImageSource | null = null;
+    (canvasContext.drawImage as ReturnType<typeof vi.fn>).mockImplementation((source) => {
+      sourceAtDraw = source as CanvasImageSource;
+    });
+
+    hook.result.current.renderFrame(0.5, true, false);
+
+    expect(sourceAtDraw).toBeInstanceOf(HTMLCanvasElement);
+    expect(sourceAtDraw).not.toBe(imageElement);
+    const blurredCanvas = sourceAtDraw as unknown as HTMLCanvasElement;
+    expect(blurredCanvas.width).toBeLessThan(imageElement.naturalWidth);
+    expect(canvasContext.filter).toBe('none');
+  });
 
   it('動画→動画境界で 2 本目の active video に対し 1 度だけ境界キックを掛ける', () => {
     const video1 = createVideoItem({ id: 'v1', duration: 2 });
@@ -610,6 +640,8 @@ describe('apple-safari preview engine boundary kick', () => {
         narrationsRef: createRef<NarrationClip[]>([]),
         captionsRef: createRef<Caption[]>([]),
         captionSettingsRef: createRef({ enabled: false } as unknown as CaptionSettings),
+        videoTitle: DEFAULT_VIDEO_TITLE_SETTINGS,
+        videoTitleRef: createRef(DEFAULT_VIDEO_TITLE_SETTINGS),
         totalDurationRef: createRef(2),
         currentTimeRef: createRef(0),
         canvasRef: createRef({
@@ -723,6 +755,8 @@ describe('apple-safari preview engine boundary kick', () => {
         narrationsRef: createRef<NarrationClip[]>([]),
         captionsRef: createRef<Caption[]>([]),
         captionSettingsRef: createRef({ enabled: false } as unknown as CaptionSettings),
+        videoTitle: DEFAULT_VIDEO_TITLE_SETTINGS,
+        videoTitleRef: createRef(DEFAULT_VIDEO_TITLE_SETTINGS),
         totalDurationRef: createRef(2),
         currentTimeRef: createRef(0),
         canvasRef: createRef({
@@ -847,6 +881,8 @@ describe('apple-safari preview engine boundary kick', () => {
         narrationsRef: createRef<NarrationClip[]>([]),
         captionsRef: createRef<Caption[]>([]),
         captionSettingsRef: createRef({ enabled: false } as unknown as CaptionSettings),
+        videoTitle: DEFAULT_VIDEO_TITLE_SETTINGS,
+        videoTitleRef: createRef(DEFAULT_VIDEO_TITLE_SETTINGS),
         totalDurationRef: createRef(6),
         currentTimeRef: createRef(5.95),
         canvasRef: createRef({
@@ -974,6 +1010,8 @@ describe('apple-safari preview engine boundary kick', () => {
         narrationsRef: createRef<NarrationClip[]>([]),
         captionsRef: createRef<Caption[]>([]),
         captionSettingsRef: createRef({ enabled: false } as unknown as CaptionSettings),
+        videoTitle: DEFAULT_VIDEO_TITLE_SETTINGS,
+        videoTitleRef: createRef(DEFAULT_VIDEO_TITLE_SETTINGS),
         totalDurationRef: createRef(6),
         currentTimeRef: createRef(5.95),
         canvasRef: createRef({

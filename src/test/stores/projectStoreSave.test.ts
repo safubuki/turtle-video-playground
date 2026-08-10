@@ -29,6 +29,10 @@ vi.mock('../../utils/indexedDB', () => ({
 }));
 
 import { useProjectStore, isStorageQuotaError } from '../../stores/projectStore';
+import { useMediaStore } from '../../stores/mediaStore';
+import { useCanvasStore } from '../../stores/canvasStore';
+import { useOverlayStore } from '../../stores/overlayStore';
+import { DEFAULT_WATERMARK_OVERLAY } from '../../utils/watermarkOverlay';
 import {
   createIndexedDbProjectPersistenceAdapter,
   setProjectPersistenceAdapter,
@@ -47,6 +51,10 @@ const defaultCaptionSettings: CaptionSettings = {
   strokeWidth: 2,
   position: 'bottom',
   blur: 0,
+  backgroundEnabled: false,
+  backgroundColor: '#000000',
+  backgroundOpacity: 0.45,
+  backgroundRadius: 16,
   bulkFadeIn: false,
   bulkFadeOut: false,
   bulkFadeInDuration: 0.5,
@@ -163,6 +171,16 @@ describe('projectStore save behavior', () => {
       saveHealth: null,
       saveHealthError: null,
     });
+    useCanvasStore.getState().setAspectRatio('landscape');
+    useMediaStore.setState({
+      projectPosterMode: 'auto',
+      projectPosterTimelineTime: 0.2,
+      projectPosterDataUrl: null,
+      projectPosterAspectRatio: 'landscape',
+    });
+    useOverlayStore.setState({
+      watermark: { ...DEFAULT_WATERMARK_OVERLAY },
+    });
   });
 
   it('手動保存で容量不足の場合は失敗を返し、自動保存は勝手に削除しない', async () => {
@@ -188,6 +206,161 @@ describe('projectStore save behavior', () => {
     expect(mocks.deleteProject).not.toHaveBeenCalled();
     expect(useProjectStore.getState().lastAutoSave).toBe('2026-02-17T00:00:00.000Z');
     expect(useProjectStore.getState().lastSaveFailure?.category).toBe('storage-quota');
+  });
+
+  it('縦向きの手動ポスターを向き・モード込みで保存復元する', async () => {
+    useCanvasStore.getState().setAspectRatio('portrait');
+    useMediaStore.setState({
+      projectPosterMode: 'manual',
+      projectPosterTimelineTime: 3.25,
+      projectPosterDataUrl: 'data:image/jpeg;base64,portrait',
+      projectPosterAspectRatio: 'portrait',
+    });
+    mocks.saveProject.mockResolvedValueOnce(undefined);
+
+    await useProjectStore.getState().saveProjectManual(
+      [],
+      false,
+      null,
+      false,
+      [],
+      false,
+      [],
+      defaultCaptionSettings,
+      false,
+    );
+
+    const saved = mocks.saveProject.mock.calls[mocks.saveProject.mock.calls.length - 1]?.[0] as ProjectData;
+    expect(saved.aspectRatio).toBe('portrait');
+    expect(saved.projectPosterMode).toBe('manual');
+    expect(saved.projectPosterTimelineTime).toBeCloseTo(3.25);
+    expect(saved.projectPosterDataUrl).toBe('data:image/jpeg;base64,portrait');
+    expect(saved.projectPosterAspectRatio).toBe('portrait');
+
+    mocks.loadProject.mockResolvedValueOnce(saved);
+    const loaded = await useProjectStore.getState().loadProjectFromSlot('manual');
+
+    expect(loaded?.projectPosterMode).toBe('manual');
+    expect(loaded?.projectPosterTimelineTime).toBeCloseTo(3.25);
+    expect(loaded?.projectPosterDataUrl).toBe('data:image/jpeg;base64,portrait');
+    expect(loaded?.projectPosterAspectRatio).toBe('portrait');
+  });
+
+  it('ウォーターマーク画像と全調整値を手動保存・復元する', async () => {
+    const file = new File(['brand'], 'brand.png', { type: 'image/png' });
+    useOverlayStore.setState({
+      watermark: {
+        ...DEFAULT_WATERMARK_OVERLAY,
+        file,
+        url: 'blob:brand',
+        enabled: false,
+        startTime: 1.5,
+        endTime: 9.5,
+        positionX: 20,
+        positionY: 80,
+        size: 1.35,
+        opacity: 0.42,
+        rotation: -12,
+        mask: 'circle',
+        maskSize: 62,
+        feather: 8,
+      },
+    });
+    mocks.fileToArrayBuffer.mockResolvedValueOnce(new ArrayBuffer(5));
+    mocks.saveProject.mockResolvedValueOnce(undefined);
+
+    await useProjectStore.getState().saveProjectManual(
+      [],
+      false,
+      null,
+      false,
+      [],
+      false,
+      [],
+      defaultCaptionSettings,
+      false,
+    );
+
+    const saved = mocks.saveProject.mock.calls[mocks.saveProject.mock.calls.length - 1]?.[0] as ProjectData;
+    expect(saved.watermarkOverlay).toMatchObject({
+      fileName: 'brand.png',
+      fileType: 'image/png',
+      enabled: false,
+      startTime: 1.5,
+      endTime: 9.5,
+      positionX: 20,
+      positionY: 80,
+      size: 1.35,
+      opacity: 0.42,
+      rotation: -12,
+      mask: 'circle',
+      maskSize: 62,
+      feather: 8,
+    });
+
+    mocks.loadProject.mockResolvedValueOnce(saved);
+    const loaded = await useProjectStore.getState().loadProjectFromSlot('manual');
+    expect(loaded?.watermarkOverlay).toMatchObject({
+      enabled: false,
+      startTime: 1.5,
+      endTime: 9.5,
+      mask: 'circle',
+      maskSize: 62,
+      feather: 8,
+    });
+    expect(loaded?.watermarkOverlay.file?.name).toBe('brand.png');
+    expect(loaded?.watermarkOverlay.url).toMatch(/^blob:/);
+  });
+
+  it('旧保存データではウォーターマークを画像なしの既定値へ補完する', async () => {
+    const legacyProject: ProjectData = {
+      slot: 'manual',
+      savedAt: '2026-07-27T00:00:00.000Z',
+      version: '5.3.0',
+      mediaItems: [],
+      isClipsLocked: false,
+      bgm: null,
+      isBgmLocked: false,
+      narrations: [],
+      isNarrationLocked: false,
+      captions: [],
+      captionSettings: defaultCaptionSettings,
+      isCaptionsLocked: false,
+    };
+    mocks.loadProject.mockResolvedValueOnce(legacyProject);
+
+    const loaded = await useProjectStore.getState().loadProjectFromSlot('manual');
+    expect(loaded?.watermarkOverlay).toEqual(DEFAULT_WATERMARK_OVERLAY);
+  });
+
+  it('保存データ内の手動ポスター比率が動画形式と不一致なら読み込み時に自動へ戻す', async () => {
+    const mismatchedProject: ProjectData = {
+      slot: 'manual',
+      savedAt: '2026-07-27T00:00:00.000Z',
+      version: '5.3.0',
+      mediaItems: [],
+      isClipsLocked: false,
+      bgm: null,
+      isBgmLocked: false,
+      narrations: [],
+      isNarrationLocked: false,
+      captions: [],
+      captionSettings: defaultCaptionSettings,
+      isCaptionsLocked: false,
+      aspectRatio: 'portrait',
+      projectPosterMode: 'manual',
+      projectPosterTimelineTime: 4,
+      projectPosterDataUrl: 'data:image/jpeg;base64,landscape',
+      projectPosterAspectRatio: 'landscape',
+    };
+    mocks.loadProject.mockResolvedValueOnce(mismatchedProject);
+
+    const loaded = await useProjectStore.getState().loadProjectFromSlot('manual');
+
+    expect(loaded?.projectPosterMode).toBe('auto');
+    expect(loaded?.projectPosterTimelineTime).toBeUndefined();
+    expect(loaded?.projectPosterDataUrl).toBeNull();
+    expect(loaded?.projectPosterAspectRatio).toBe('portrait');
   });
 
   it('容量不足以外の手動保存失敗では再試行しない', async () => {
@@ -533,6 +706,7 @@ describe('projectStore save behavior', () => {
       createMediaItem('standard-video.mp4', 'video'),
       createMediaItem('still.png', 'image'),
     ];
+    mediaItems[0].blur = 12;
     const bgm = createAudioTrack('bgm.mp3', {
       delay: 1.25,
       volume: 0.65,
@@ -564,6 +738,10 @@ describe('projectStore save behavior', () => {
       overridePosition: 'center' as const,
       overrideFontStyle: 'mincho' as const,
       overrideFontSize: 'large' as const,
+      overrideFontColor: '#123456',
+      overrideStrokeColor: '#ABCDEF',
+      overrideStrokeWidth: 6.5,
+      overrideBlur: 2.5,
       overrideFadeIn: 'on' as const,
       overrideFadeOut: 'off' as const,
     }];
@@ -571,6 +749,10 @@ describe('projectStore save behavior', () => {
       ...defaultCaptionSettings,
       position: 'center' as const,
       blur: 2,
+      backgroundEnabled: true,
+      backgroundColor: '#000000',
+      backgroundOpacity: 0.4,
+      backgroundRadius: 8,
       bulkFadeIn: true,
       bulkFadeOut: true,
       bulkFadeInDuration: 1,
@@ -595,8 +777,13 @@ describe('projectStore save behavior', () => {
     const lastSaveCall = mocks.saveProject.mock.calls[mocks.saveProject.mock.calls.length - 1];
     const savedProjectData = lastSaveCall?.[0] as ProjectData;
     expect(savedProjectData.mediaItems).toHaveLength(2);
+    expect(savedProjectData.mediaItems[0].blur).toBe(12);
     expect(savedProjectData.narrations[0].aiScript).toBe('こんにちは、タートルビデオです。');
     expect(savedProjectData.captions[0].overrideFontStyle).toBe('mincho');
+    expect(savedProjectData.captions[0].overrideFontColor).toBe('#123456');
+    expect(savedProjectData.captions[0].overrideStrokeColor).toBe('#ABCDEF');
+    expect(savedProjectData.captions[0].overrideStrokeWidth).toBe(6.5);
+    expect(savedProjectData.captions[0].overrideBlur).toBe(2.5);
     expect(savedProjectData.captionSettings.position).toBe('center');
 
     mocks.loadProject.mockResolvedValueOnce(savedProjectData);
@@ -609,6 +796,8 @@ describe('projectStore save behavior', () => {
     }
 
     expect(loaded.mediaItems.map((item) => item.file.name)).toEqual(['standard-video.mp4', 'still.png']);
+    expect(loaded.mediaItems[0].blur).toBe(12);
+    expect(loaded.mediaItems[1].blur).toBe(0);
     expect(loaded.isClipsLocked).toBe(true);
     expect(loaded.bgm?.file.name).toBe('bgm.mp3');
     expect(loaded.bgm?.delay).toBeCloseTo(1.25);
@@ -626,6 +815,10 @@ describe('projectStore save behavior', () => {
     expect(loaded.isCaptionsLocked).toBe(true);
     expect(loaded.captions[0].overridePosition).toBe('center');
     expect(loaded.captions[0].overrideFontStyle).toBe('mincho');
+    expect(loaded.captions[0].overrideFontColor).toBe('#123456');
+    expect(loaded.captions[0].overrideStrokeColor).toBe('#ABCDEF');
+    expect(loaded.captions[0].overrideStrokeWidth).toBe(6.5);
+    expect(loaded.captions[0].overrideBlur).toBe(2.5);
     expect(loaded.captions[0].overrideFadeIn).toBe('on');
   });
 

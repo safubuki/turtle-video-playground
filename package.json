@@ -1,6 +1,6 @@
 {
   "name": "turtle-video-playground",
-  "version": "5.3.0",
+  "version": "6.0.0",
   "type": "module",
   "description": "タートルビデオ動画編集",
   "scripts": {
@@ -33,7 +33,7 @@
     "url": "git+https://github.com/safubuki/turtle-video-playground.git"
   },
   "keywords": [],
-  "author": "",
+  "author": "safubuki (Turtle Village)",
   "license": "GPL-3.0",
   "bugs": {
     "url": "https://github.com/safubuki/turtle-video-playground/issues"

@@ -6,6 +6,7 @@
  */
 
 import type { PlatformCapabilities } from '../../../utils/platform';
+import { resolveVideoSafeEndSourceTime } from '../../../utils/playbackSpeed';
 
 export interface PreviewPlatformPolicy {
   previewSyncThresholdSec: number;
@@ -57,8 +58,12 @@ export interface PreviewAudioProbeTimelineItem {
 
 export interface VideoClipEndGuardOptions {
   clipLocalTime: number;
+  /** タイムライン尺（秒） */
   clipDuration: number;
   trimStart: number;
+  /** 動画倍速。未指定は 1。safe end のソース時刻計算に使う */
+  playbackSpeed?: number;
+  trimEnd?: number;
   videoCurrentTime: number;
   videoEnded: boolean;
   isExporting?: boolean;
@@ -101,6 +106,31 @@ export interface ExportImageToVideoFrameHoldOptions extends ExportImageToVideoSt
   targetTime: number;
   /** currentTime 補正が必要とみなす許容誤差。既定値は 0.004 秒。 */
   syncToleranceSec?: number;
+}
+
+export interface StandardExportVideoBoundaryStallOptions {
+  isExporting: boolean;
+  activeItemType: 'video' | 'image' | null;
+  previousItemType: 'video' | 'image' | null;
+  clipLocalTime: number;
+  videoReadyState: HTMLMediaElement['readyState'];
+  videoPaused: boolean;
+  videoSeeking: boolean;
+  videoWidth: number;
+  videoHeight: number;
+  videoHasError: boolean;
+  videoCurrentTime: number;
+  targetTime: number;
+  stalledForMs: number;
+  syncToleranceSec?: number;
+  minimumReadyState?: HTMLMediaElement['readyState'];
+  boundaryWindowSec?: number;
+  timeoutMs?: number;
+}
+
+export interface StandardExportVideoBoundaryStallDecision {
+  shouldPauseTimeline: boolean;
+  timedOut: boolean;
 }
 
 export interface AndroidPreviewVideoRecoveryOptions {
@@ -163,6 +193,17 @@ export const ANDROID_PREVIEW_DRIFT_FIX_THRESHOLD_SEC = ANDROID_PREVIEW_TIGHT_SYN
 export const ANDROID_PREVIEW_SOFT_DRAW_DRIFT_THRESHOLD_SEC = 0.25;
 export const ANDROID_PREVIEW_RESYNC_THRESHOLD_SEC = 0.45;
 export const EXPORT_IMAGE_TO_VIDEO_STABILIZATION_SYNC_TOLERANCE_SEC = 0.004;
+// export 開始 video / video→video の active 動画が連続再生可能になるまでだけ、export 時計を止める。
+// クリップ全体へ広げると native 連続再生を壊すため、境界先頭の短い窓に限定する。
+export const STANDARD_EXPORT_VIDEO_BOUNDARY_STALL_WINDOW_SEC = 0.5;
+// HAVE_CURRENT_DATA(2) だけでは「現在絵は描けるが、再生開始後の次フレームが未デコード」を
+// 許してしまう。export の video head は HAVE_FUTURE_DATA(3) まで待ち、開始時計だけの先行を防ぐ。
+export const STANDARD_EXPORT_VIDEO_HEAD_MIN_READY_STATE: HTMLMediaElement['readyState'] =
+  typeof HTMLMediaElement !== 'undefined'
+    ? HTMLMediaElement.HAVE_FUTURE_DATA
+    : 3;
+// 壊れた素材や decoder error で export が永久停止しないための最終フォールバック。
+export const STANDARD_EXPORT_VIDEO_BOUNDARY_STALL_TIMEOUT_MS = 5000;
 
 /**
  * プラットフォーム capability から、プレビュー制御用の方針を組み立てる。
@@ -372,17 +413,22 @@ export function getPreviewAudioOutputMode(
     isExporting: boolean;
     audibleSourceCount: number;
     desiredVolume: number;
+    /** フェード適用前の基準音量。増幅（>100%）判定に使う（フェード中の経路切替を防ぐ） */
+    baseVolume?: number;
     sourceType?: 'video' | 'audio';
   },
 ): PreviewAudioOutputMode {
+  // HTMLMediaElement.volume は 1.0 が上限のため、増幅（>100%）は native 経路では表現できない。
+  // 増幅が設定された動画だけ WebAudio 経路（gain）へルーティングして反映する。
+  const wantsAmplification = (options.baseVolume ?? options.desiredVolume) > 1.001;
+
+  // 一度 WebAudio ノードを持った要素は native へ戻さない（経路ラッチ）。
+  // createMediaElementSource() は同一要素に 1 回しか呼べず、disconnect() してもブラウザ内部の
+  // 「WebAudio に接続済み」状態は解除されない不可逆操作。100% を跨ぐ音量変更のたびに
+  // attach/detach を往復させるとメディアパイプラインの再構成でデコードが止まり、
+  // プレビューがカクつく（音量を頻繁に変えたときだけ再生が引っかかる不具合の原因）。
+  // ノードがあるなら 100% 以下も gain で正確に表現できるため、webaudio に留まる方が安全。
   if (options.hasAudioNode) {
-    if (
-      !options.isExporting
-      && options.sourceType === 'video'
-      && options.audibleSourceCount <= 1
-    ) {
-      return 'native';
-    }
     return 'webaudio';
   }
 
@@ -391,7 +437,7 @@ export function getPreviewAudioOutputMode(
   }
 
   if (!options.isExporting && options.sourceType === 'video') {
-    return 'native';
+    return wantsAmplification ? 'webaudio' : 'native';
   }
 
   if (Math.abs(options.desiredVolume - 1) > 0.001) {
@@ -484,7 +530,12 @@ export function shouldHoldVideoFrameAtClipEnd(
     return false;
   }
 
-  const safeClipEndTime = options.trimStart + Math.max(0, clipDuration - 0.001);
+  const safeClipEndTime = resolveVideoSafeEndSourceTime({
+    trimStart: options.trimStart,
+    timelineDuration: clipDuration,
+    playbackSpeed: options.playbackSpeed,
+    trimEnd: options.trimEnd,
+  });
   // PC / Android export では、途中クリップ終端の hold が
   // requestAnimationFrame ベースの export 時刻停止を誘発しやすい。
   // ただし video -> video 境界だけは、切替瞬間の単発黒フレームを避けるため
@@ -699,4 +750,134 @@ export function getAndroidPreviewRecoveryDecision(
   if (options.videoWidth <= 0 || options.videoHeight <= 0) return { ...empty, shouldRecover: true, shouldHoldFrame: true, shouldRebaseClockAfterReady: true, reason: 'dimension-zero' };
   if (Math.abs(options.videoCurrentTime - options.targetTime) > syncThresholdSec) return { ...empty, shouldRecover: true, shouldHoldFrame: true, shouldResyncTime: true, shouldRebaseClockAfterReady: true, reason: 'timeline-drift' };
   return empty;
+}
+
+// 再生中の active video が seeking / readyState 低のまま固まったと判断するまでの時間。
+// 通常のシーク完了 (数十〜300ms 程度) を誤検知しないよう余裕を持たせる。
+export const STANDARD_PREVIEW_STALL_KICK_AFTER_MS = 900;
+// watchdog kick (currentTime 再代入) の最小間隔。seek 連打で固着を悪化させない。
+export const STANDARD_PREVIEW_STALL_KICK_INTERVAL_MS = 1200;
+
+export type StandardPreviewStallKickReason = 'seek-stuck' | 'ready-state-stuck';
+
+export interface StandardPreviewStallKickOptions {
+  isExporting: boolean;
+  isActivePlaying: boolean;
+  isUserSeeking: boolean;
+  videoSeeking: boolean;
+  videoReadyState: number;
+  videoHasError: boolean;
+  stalledForMs: number;
+  sinceLastKickMs: number;
+  kickAfterMs?: number;
+  kickIntervalMs?: number;
+}
+
+export interface StandardPreviewStallKickDecision {
+  shouldKick: boolean;
+  reason: StandardPreviewStallKickReason | null;
+}
+
+/**
+ * 再生中の active video のデコーダ固着 (seeking のまま戻らない / readyState が上がらない) を検出し、
+ * currentTime の割り込み再代入 (= 進行中シークのキャンセルと再発行) で叩き起こすべきかを判定する。
+ * `.load()` は readyState を 0 に戻す破壊的操作で過去に退行を起こしたため、watchdog では使わない。
+ */
+export function getStandardPreviewStallKickDecision(
+  options: StandardPreviewStallKickOptions,
+): StandardPreviewStallKickDecision {
+  const none: StandardPreviewStallKickDecision = { shouldKick: false, reason: null };
+  const kickAfterMs = options.kickAfterMs ?? STANDARD_PREVIEW_STALL_KICK_AFTER_MS;
+  const kickIntervalMs = options.kickIntervalMs ?? STANDARD_PREVIEW_STALL_KICK_INTERVAL_MS;
+
+  if (options.isExporting || !options.isActivePlaying || options.isUserSeeking) return none;
+  if (options.videoHasError) return none;
+
+  const isStalled =
+    options.videoSeeking
+    || options.videoReadyState < MIN_VIDEO_READY_STATE_FOR_CURRENT_FRAME;
+  if (!isStalled) return none;
+  if (options.stalledForMs < kickAfterMs) return none;
+  if (options.sinceLastKickMs < kickIntervalMs) return none;
+
+  if (options.videoSeeking) return { shouldKick: true, reason: 'seek-stuck' };
+  // readyState 0 はメタデータ未取得で seek 先が定まらないため、既存の load() 回復経路に委ねる。
+  if (options.videoReadyState >= 1) return { shouldKick: true, reason: 'ready-state-stuck' };
+  return none;
+}
+
+export interface FadeStallSnapshotFrameOptions {
+  isExporting: boolean;
+  isVideoDrawable: boolean;
+  isInFadeRegion: boolean;
+  shouldBlackoutFadeTail: boolean;
+  activeVideoId: string | null;
+  snapshotVideoId: string | null;
+  snapshotWidth: number;
+  snapshotHeight: number;
+}
+
+/**
+ * fade region 中は holdFrame による canvas 保持を使えない (旧フレームが透けて見えるため毎フレーム
+ * 黒クリアする) が、デコーダ固着で実フレームが無いと純粋な黒が出続けてブラックアウトに見える。
+ * その場合に限り、直前にキャプチャした非黒スナップショットへ fade alpha を掛けて描画してよいかを返す。
+ * fade 終端の明示的ブラックアウト (shouldBlackoutFadeTail) は仕様通り黒を優先する。
+ */
+export function shouldDrawFadeStallSnapshotFrame(
+  options: FadeStallSnapshotFrameOptions,
+): boolean {
+  return !options.isExporting
+    && !options.isVideoDrawable
+    && options.isInFadeRegion
+    && !options.shouldBlackoutFadeTail
+    && options.activeVideoId !== null
+    && options.snapshotVideoId === options.activeVideoId
+    && options.snapshotWidth > 0
+    && options.snapshotHeight > 0;
+}
+
+/**
+ * standard export の開始 video / video→video 境界で、active 動画の連続再生準備を
+ * 待つべきか判定する。
+ *
+ * export 中に次動画を常時 prefetch すると現在動画の decode / Canvas 転送と競合して全体 FPS が
+ * 落ちるため、追加 decode は active 化後にだけ開始する。その準備中は壁時計を進めず、未描画の
+ * frame index を Encoder 側へ公開しない。通常 preview、image→video、クリップ途中には波及させない。
+ */
+export function getStandardExportVideoBoundaryStallDecision(
+  options: StandardExportVideoBoundaryStallOptions,
+): StandardExportVideoBoundaryStallDecision {
+  const none: StandardExportVideoBoundaryStallDecision = {
+    shouldPauseTimeline: false,
+    timedOut: false,
+  };
+  const boundaryWindowSec = options.boundaryWindowSec
+    ?? STANDARD_EXPORT_VIDEO_BOUNDARY_STALL_WINDOW_SEC;
+  const timeoutMs = options.timeoutMs ?? STANDARD_EXPORT_VIDEO_BOUNDARY_STALL_TIMEOUT_MS;
+  const syncToleranceSec = options.syncToleranceSec ?? 0.05;
+  const minimumReadyState = options.minimumReadyState
+    ?? STANDARD_EXPORT_VIDEO_HEAD_MIN_READY_STATE;
+
+  if (!options.isExporting) return none;
+  if (
+    options.activeItemType !== 'video'
+    || (options.previousItemType !== null && options.previousItemType !== 'video')
+  ) return none;
+  if (options.clipLocalTime < 0 || options.clipLocalTime > boundaryWindowSec) return none;
+  if (options.videoHasError) return none;
+
+  const isDrawable =
+    options.videoReadyState >= minimumReadyState
+    && !options.videoPaused
+    && !options.videoSeeking
+    && options.videoWidth > 0
+    && options.videoHeight > 0;
+  const isSynchronized =
+    Math.abs(options.videoCurrentTime - options.targetTime) <= syncToleranceSec;
+  if (isDrawable && isSynchronized) return none;
+  if (options.stalledForMs >= timeoutMs) {
+    return { shouldPauseTimeline: false, timedOut: true };
+  }
+
+  return { shouldPauseTimeline: true, timedOut: false };
 }

@@ -1,10 +1,13 @@
 /**
  * @file indexedDB.ts
  * @author Turtle Village
+ * @copyright Copyright (C) 2026 safubuki (Turtle Village)
+ * @license GPL-3.0-or-later
  * @description IndexedDBのラッパーユーティリティ。プロジェクトデータの保存・読み込み・削除を行う。
  */
 
 import { useLogStore } from '../stores/logStore';
+import type { CaptionFontStyle } from '../types';
 
 const DB_NAME = 'turtle-video-db';
 const DB_VERSION = 1;
@@ -57,11 +60,31 @@ export interface SerializedMediaItem {
   scale: number;
   positionX: number;
   positionY: number;
+  /** 90度単位の時計回り回転（0 / 90 / 180 / 270）。旧データには存在しないため任意 */
+  rotation?: number;
+  /** クリップ単位のぼかし強度（0〜30px @1080p基準）。旧データには存在しないため任意 */
+  blur?: number;
   isTransformOpen: boolean;
   isLocked: boolean;
   // ソース動画の解像度（エクスポートキャンバスサイズの動的決定に使用）
   sourceWidth?: number;
   sourceHeight?: number;
+  // 次のクリップへのトランジション（standard フレーバー限定機能・任意）
+  transitionToNext?: { type: 'dissolve' | 'fade-black' | 'fade-white'; duration: number } | null;
+  /** 動画サムネイル設定モード（任意・旧データは auto） */
+  thumbnailMode?: 'auto' | 'manual';
+  /** サムネイル取得位置（元動画上の秒・任意） */
+  thumbnailSourceTime?: number;
+  /** 動画再生速度 1/2/4/8（任意・旧データは 1） */
+  playbackSpeed?: 1 | 2 | 4 | 8;
+  /** 倍速バッジ表示（任意・旧データは false） */
+  showSpeedBadge?: boolean;
+  /** バッジ文言 ja | en（任意・旧データは ja） */
+  speedBadgeLabelStyle?: 'ja' | 'en';
+  /** バッジ位置 X%（任意） */
+  speedBadgePositionX?: number;
+  /** バッジ位置 Y%（任意） */
+  speedBadgePositionY?: number;
 }
 
 // 保存されるオーディオトラックのシリアライズ形式
@@ -98,6 +121,13 @@ export interface SerializedNarrationClip {
   aiScript?: string;
   aiVoice?: string;
   aiVoiceStyle?: string;
+  /** ナレーション全体の場面・状況（任意・旧データ互換） */
+  aiNarrationScene?: string;
+  // クリップ範囲基準フェード（BGM クリップ用・任意）
+  fadeIn?: boolean;
+  fadeOut?: boolean;
+  fadeInDuration?: number;
+  fadeOutDuration?: number;
 }
 
 // 保存されるキャプションの形式
@@ -111,28 +141,138 @@ export interface SerializedCaption {
   fadeInDuration: number;
   fadeOutDuration: number;
   overridePosition?: 'top' | 'center' | 'bottom';
-  overrideFontStyle?: 'gothic' | 'mincho';
+  overrideFontStyle?: CaptionFontStyle;
   overrideFontSize?: 'small' | 'medium' | 'large' | 'xlarge';
+  overrideFontColor?: string;
+  overrideStrokeColor?: string;
+  overrideStrokeWidth?: number;
+  overrideBlur?: number;
+  /** 個別背景帯（旧データでは未定義 → 一括設定を継承） */
+  overrideBackgroundEnabled?: boolean;
+  overrideBackgroundColor?: string;
+  overrideBackgroundOpacity?: number;
+  overrideBackgroundRadius?: number;
   overrideFadeIn?: 'on' | 'off';
   overrideFadeOut?: 'on' | 'off';
   overrideFadeInDuration?: number;
   overrideFadeOutDuration?: number;
+  // 個別カスタム値（standard フレーバー限定・任意）
+  overrideFontSizeCustom?: number;
+  overridePositionCustom?: { x: number; y: number };
+  // 時分割表示の任意設定（standard フレーバー限定・任意）
+  sequentialFadeMode?: 'card' | 'line';
+  sequentialGapSec?: number;
 }
 
 // キャプション設定の形式
 export interface SerializedCaptionSettings {
   enabled: boolean;
   fontSize: 'small' | 'medium' | 'large' | 'xlarge';
-  fontStyle: 'gothic' | 'mincho';
+  fontStyle: CaptionFontStyle;
   fontColor: string;
   strokeColor: string;
   strokeWidth: number;
   position: 'top' | 'center' | 'bottom';
   blur: number; // ぼかし強度（0〜5px、0=なし）
+  /** キャプション背景帯（旧データでは未定義 → 読込時 OFF） */
+  backgroundEnabled?: boolean;
+  backgroundColor?: string;
+  backgroundOpacity?: number;
+  backgroundRadius?: number;
   bulkFadeIn: boolean;
   bulkFadeOut: boolean;
   bulkFadeInDuration: number;
   bulkFadeOutDuration: number;
+  // 一括カスタム値（standard フレーバー限定機能・任意）
+  fontSizeCustom?: number | null;
+  positionCustom?: { x: number; y: number } | null;
+}
+
+/**
+ * 動画タイトル設定の形式（Issue #211）。
+ * キャプションとは別管理のため captions / captionSettings とは独立したフィールドに保存する。
+ * 旧データ（タイトル未対応バージョン）には存在しないため全体を任意とし、
+ * 読み込み時は normalizeVideoTitleSettings() で既定値へフォールバックする。
+ */
+export interface SerializedVideoTitleSettings {
+  enabled: boolean;
+  text: string;
+  startTime: number;
+  endTime: number;
+  fontStyle: CaptionFontStyle;
+  fontColor: string;
+  strokeColor: string;
+  strokeWidth: number;
+  /** 文字サイズのプリセット（キャプションと同じ体系） */
+  fontSize: 'small' | 'medium' | 'large' | 'xlarge';
+  /** カスタム文字サイズ px @1080p 基準（任意・null でプリセット使用） */
+  fontSizeCustom?: number | null;
+  position: 'top' | 'center' | 'bottom';
+  positionCustom?: { x: number; y: number } | null;
+  backgroundEnabled: boolean;
+  backgroundColor: string;
+  backgroundOpacity: number;
+  /** 背景の帯の角丸半径 px @1080p 基準（任意・旧データは既定値で補完） */
+  backgroundRadius?: number;
+  fadeIn: boolean;
+  fadeOut: boolean;
+  fadeInDuration: number;
+  fadeOutDuration: number;
+}
+
+/** ウォーターマークの保存形式（Issue #210）。Object URL は保存しない */
+export interface SerializedWatermarkOverlay {
+  fileName: string;
+  fileType: string;
+  fileLastModified?: number;
+  fileData: ArrayBuffer;
+  enabled: boolean;
+  /** 本編のみ / 全編（エンドロール含む）。旧データには無く 'main' へ正規化される */
+  scope?: 'main' | 'full';
+  startTime: number;
+  endTime: number;
+  positionX: number;
+  positionY: number;
+  size: number;
+  opacity: number;
+  rotation: number;
+  mask: 'rectangle' | 'rounded' | 'circle';
+  maskSize?: number;
+  feather: number;
+  /** 任意・旧データは false / 1.0 で補完 */
+  fadeIn?: boolean;
+  fadeOut?: boolean;
+  fadeInDuration?: number;
+  fadeOutDuration?: number;
+}
+
+/**
+ * エンドロール（クリップ後に続く単色背景 + ロゴ）の保存形。
+ * ウォーターマークとは別フィールドで保存し、画像・設定が混ざらないようにする。
+ * 旧データにはこのフィールド自体が無く、読込時は既定値（無効・5秒・黒）へ正規化される。
+ */
+export interface SerializedEndrollOverlay {
+  fileName: string;
+  fileType: string;
+  fileLastModified?: number;
+  fileData: ArrayBuffer;
+  enabled: boolean;
+  durationSec: number;
+  backgroundMode: 'black' | 'white' | 'custom';
+  backgroundColor: string;
+  bgmFadeOut: boolean;
+  positionX: number;
+  positionY: number;
+  size: number;
+  opacity: number;
+  rotation: number;
+  mask: 'rectangle' | 'rounded' | 'circle';
+  maskSize?: number;
+  feather: number;
+  fadeIn?: boolean;
+  fadeOut?: boolean;
+  fadeInDuration?: number;
+  fadeOutDuration?: number;
 }
 
 // プロジェクトデータ全体
@@ -149,6 +289,14 @@ export interface ProjectData {
   bgm: SerializedAudioTrack | null;
   isBgmLocked: boolean;
   narrations: SerializedNarrationClip[];
+  // 複数 BGM クリップ（standard フレーバー限定機能・任意）。
+  // 存在する場合、bgm フィールドは先頭クリップの近似ミラー（iOS/旧版互換用）
+  bgmClips?: SerializedNarrationClip[];
+  /**
+   * 動画尺に合わせて BGM 有効区間を自動調整するか（任意・既定 true）。
+   * 旧データに無い場合は true として読む。
+   */
+  bgmAutoAdjustToTimeline?: boolean;
   narration?: SerializedAudioTrack | null;
   isNarrationLocked: boolean;
   
@@ -156,6 +304,35 @@ export interface ProjectData {
   captions: SerializedCaption[];
   captionSettings: SerializedCaptionSettings;
   isCaptionsLocked: boolean;
+
+  /**
+   * 動画タイトル（Issue #211・任意）。キャプションとは別管理。
+   * 旧データには無いため undefined を許容し、既定値へフォールバックする。
+   */
+  videoTitle?: SerializedVideoTitleSettings;
+
+  /**
+   * カードとは独立した範囲指定ウォーターマーク（Issue #210・任意）。
+   * 旧データは undefined のため画像なしの既定状態へ補完する。
+   */
+  watermarkOverlay?: SerializedWatermarkOverlay;
+
+  /** エンドロール。任意・旧データには存在しない（additive） */
+  endrollOverlay?: SerializedEndrollOverlay;
+
+  // 出力の向き（'landscape'=16:9 / 'portrait'=9:16）。任意・既定 landscape（旧データ後方互換）。
+  aspectRatio?: 'landscape' | 'portrait';
+
+  /**
+   * プロジェクト全体のポスター（アプリ内プレビュー用）。
+   * OS エクスプローラーの動画アイコンとは別（MP4 への埋め込みなし）。
+   */
+  projectPosterMode?: 'auto' | 'manual';
+  projectPosterTimelineTime?: number;
+  /** 小さい JPEG data URL（任意） */
+  projectPosterDataUrl?: string | null;
+  /** ポスター画像を生成した時点の出力向き（任意・旧データはプロジェクト向きへ補完） */
+  projectPosterAspectRatio?: 'landscape' | 'portrait';
 }
 
 /**

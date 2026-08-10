@@ -1,18 +1,31 @@
+/**
+ * ==================== 凍結（FROZEN / LEGACY） ====================
+ * このファイルはランタイムでは使用されていない。standard / apple-safari の
+ * フレーバー分離時に src/flavors/<flavor>/ 配下へフォーク済みで、現在は
+ * PreviewRuntime の契約型（typeof 参照）とテストからのみ参照される。
+ * 動作を変更したい場合はここではなく、対象フレーバーの
+ * src/flavors/standard/... または src/flavors/apple-safari/... を編集すること。
+ * ================================================================
+ */
 import { useCallback, type MutableRefObject } from 'react';
 
 import {
   FPS,
 } from '../../constants';
-import { createCaptionGlyphCanvas } from '../../utils/canvas';
+import { createCaptionGlyphCanvas, type CaptionFreeSnapshot } from '../../utils/canvas';
 import type {
   AudioTrack,
   Caption,
+  CaptionFontStyle,
   CaptionSettings,
   MediaElementsRef,
   MediaItem,
   NarrationClip,
+  VideoTitleSettings,
+  WatermarkOverlay,
+  EndrollOverlay,
 } from '../../types';
-import type { ExportPreparationStep, UseExportReturn } from '../../hooks/useExport';
+import type { ExportPreparationStep, UseExportReturn } from '../../hooks/export-strategies/types';
 import type { LogCategory } from '../../stores/logStore';
 import { useMediaStore } from '../../stores';
 import type { PlatformCapabilities } from '../../utils/platform';
@@ -50,11 +63,38 @@ interface PreparedPreviewAudioNodesResult {
 interface UsePreviewEngineParams {
   captions: Caption[];
   captionSettings: CaptionSettings;
+  /** 動画タイトル（Issue #211）。契約追随のみ。実装はフレーバー側 */
+  videoTitle: VideoTitleSettings;
+  /** Issue #210。契約追随のみ。描画は flavor 側 */
+  watermarkOverlay?: WatermarkOverlay;
   mediaItemsRef: MutableRefObject<MediaItem[]>;
   bgmRef: MutableRefObject<AudioTrack | null>;
   narrationsRef: MutableRefObject<NarrationClip[]>;
   captionsRef: MutableRefObject<Caption[]>;
   captionSettingsRef: MutableRefObject<CaptionSettings>;
+  /**
+   * 動画タイトル（Issue #211）。
+   * 本ファイルは凍結済みレガシー実装（フォーク元）だが、PreviewRuntime の契約型が
+   * `typeof usePreviewEngine` を参照しているため、シグネチャだけ追随させる。
+   * 実際の描画は src/flavors/<flavor>/preview/usePreviewEngine.ts が行う。
+   */
+  videoTitleRef: MutableRefObject<VideoTitleSettings>;
+  /** Issue #210。契約追随のみ */
+  watermarkOverlayRef?: MutableRefObject<WatermarkOverlay>;
+  /** Issue #210。契約追随のみ */
+  watermarkImageRef?: MutableRefObject<HTMLImageElement | null>;
+  /** エンドロール。契約追随のみ（この凍結ファイルでは描画しない） */
+  endrollOverlayRef?: MutableRefObject<EndrollOverlay>;
+  /** エンドロール。契約追随のみ */
+  endrollImageRef?: MutableRefObject<HTMLImageElement | null>;
+  /** クリップだけの尺。契約追随のみ */
+  clipsDurationRef?: MutableRefObject<number>;
+  /**
+   * キャプションを描く直前のフレームを保存する先（キャプション設定のミニプレビュー用）。
+   * メインプレビューの canvas を直接転写すると焼き込み済みキャプションと二重になるため、
+   * キャプション抜きの状態をここへ控える。
+   */
+  captionFreeSnapshotRef?: MutableRefObject<CaptionFreeSnapshot>;
   totalDurationRef: MutableRefObject<number>;
   currentTimeRef: MutableRefObject<number>;
   canvasRef: MutableRefObject<HTMLCanvasElement | null>;
@@ -132,6 +172,8 @@ interface UsePreviewEngineParams {
   logInfo: LogFn;
   logWarn: LogFn;
   logDebug: LogFn;
+  /** Issue #209: export 後に共有 media DOM を remount する（standard 実装が利用）。 */
+  remountSharedPreviewMedia?: () => Promise<'ready' | 'timeout' | 'cancelled'>;
 }
 
 interface UsePreviewEngineResult {
@@ -1040,12 +1082,13 @@ export function usePreviewEngine({
             const captionScale = Math.max(0.1, ctx.canvas.height / CAPTION_REFERENCE_HEIGHT);
             const fontSize = Math.max(1, baseFontSize * captionScale);
 
-            const fontFamilyMap = {
+            const fontFamilyMap: Partial<Record<CaptionFontStyle, string>> = {
               gothic: 'sans-serif',
               mincho: '"游明朝", "Yu Mincho", "ヒラギノ明朝 ProN", "Hiragino Mincho ProN", serif',
             };
             const effectiveFontStyle = activeCaption.overrideFontStyle ?? currentCaptionSettings.fontStyle;
-            const fontFamily = fontFamilyMap[effectiveFontStyle];
+            // 拡張フォント（standard 限定機能）の値を含むプロジェクトでも描画不能にならないよう sans-serif へフォールバック
+            const fontFamily = fontFamilyMap[effectiveFontStyle] ?? 'sans-serif';
 
             const effectivePosition = activeCaption.overridePosition ?? currentCaptionSettings.position;
             const padding = 50 * captionScale;

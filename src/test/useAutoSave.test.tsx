@@ -19,6 +19,10 @@ const defaultCaptionSettings = {
   strokeWidth: 2,
   position: 'bottom' as const,
   blur: 0,
+  backgroundEnabled: false,
+  backgroundColor: '#000000',
+  backgroundOpacity: 0.45,
+  backgroundRadius: 16,
   bulkFadeIn: false,
   bulkFadeOut: false,
   bulkFadeInDuration: 0.5,
@@ -600,6 +604,90 @@ describe('useAutoSave', () => {
     });
 
     expect(saveProjectAuto).toHaveBeenCalledTimes(2);
+  });
+
+  it('回転とキャプション個別設定を自動保存の差分として検知する', async () => {
+    const refreshSaveInfo = vi.fn().mockResolvedValue(undefined);
+    const saveProjectAuto = vi.fn().mockResolvedValue(true);
+    const mediaFile = new File(['video'], 'clip.mp4', { type: 'video/mp4' });
+
+    act(() => {
+      useProjectStore.setState({
+        refreshSaveInfo,
+        saveProjectAuto,
+        isSaving: false,
+        lastManualSave: null,
+      });
+      useMediaStore.setState({
+        mediaItems: [{
+          id: 'video-1',
+          file: mediaFile,
+          type: 'video',
+          url: 'blob:video-1',
+          volume: 1,
+          isMuted: false,
+          fadeIn: false,
+          fadeOut: false,
+          fadeInDuration: 0.5,
+          fadeOutDuration: 0.5,
+          duration: 5,
+          originalDuration: 10,
+          trimStart: 0,
+          trimEnd: 5,
+          scale: 1,
+          positionX: 0,
+          positionY: 0,
+          rotation: 0,
+          isTransformOpen: false,
+          isLocked: false,
+        }],
+        isClipsLocked: false,
+      });
+    });
+
+    const { result } = renderHook(() => useAutoSave());
+
+    await act(async () => {
+      await result.current.performAutoSave();
+    });
+    expect(saveProjectAuto).toHaveBeenCalledTimes(1);
+
+    act(() => useMediaStore.getState().rotateClip('video-1'));
+    await act(async () => {
+      await result.current.performAutoSave();
+    });
+    expect(saveProjectAuto).toHaveBeenCalledTimes(2);
+
+    act(() => useMediaStore.getState().updateBlur('video-1', 12));
+    await act(async () => {
+      await result.current.performAutoSave();
+    });
+    expect(saveProjectAuto).toHaveBeenCalledTimes(3);
+
+    const captionChanges = [
+      { overrideFontSizeCustom: 96 },
+      { overridePositionCustom: { x: 32, y: 68 } },
+      { overrideFontColor: '#123456' },
+      { overrideStrokeColor: '#ABCDEF' },
+      { overrideStrokeWidth: 6.5 },
+      { overrideBlur: 2.5 },
+      { sequentialFadeMode: 'line' as const },
+      { sequentialGapSec: 0.4 },
+    ];
+    for (const change of captionChanges) {
+      act(() => {
+        useCaptionStore.setState((state) => ({
+          captions: state.captions.map((caption) => (
+            caption.id === 'caption-1' ? { ...caption, ...change } : caption
+          )),
+        }));
+      });
+      await act(async () => {
+        await result.current.performAutoSave();
+      });
+    }
+
+    expect(saveProjectAuto).toHaveBeenCalledTimes(3 + captionChanges.length);
   });
 
   it('クリップセクションロックの変更も自動保存の差分として検知する', async () => {

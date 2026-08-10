@@ -12,6 +12,10 @@ describe('mediaStore', () => {
       mediaItems: [],
       totalDuration: 0,
       isClipsLocked: false,
+      projectPosterMode: 'auto',
+      projectPosterTimelineTime: 0.2,
+      projectPosterDataUrl: null,
+      projectPosterAspectRatio: 'landscape',
     });
   });
 
@@ -158,6 +162,41 @@ describe('mediaStore', () => {
       
       toggleClipsLock();
       expect(useMediaStore.getState().isClipsLocked).toBe(false);
+    });
+  });
+
+  describe('setAllVideosMuted', () => {
+    it('動画だけを一括ミュートし、画像は変更しない', () => {
+      useMediaStore.setState({
+        mediaItems: [
+          { id: 'v1', type: 'video', isMuted: false, duration: 5 } as any,
+          { id: 'i1', type: 'image', isMuted: false, duration: 5 } as any,
+          { id: 'v2', type: 'video', isMuted: false, duration: 5 } as any,
+        ],
+        totalDuration: 15,
+      });
+
+      useMediaStore.getState().setAllVideosMuted(true);
+
+      const { mediaItems } = useMediaStore.getState();
+      expect(mediaItems.find((m) => m.id === 'v1')?.isMuted).toBe(true);
+      expect(mediaItems.find((m) => m.id === 'v2')?.isMuted).toBe(true);
+      expect(mediaItems.find((m) => m.id === 'i1')?.isMuted).toBe(false);
+    });
+
+    it('一括ミュート解除で全動画の isMuted を false にする', () => {
+      useMediaStore.setState({
+        mediaItems: [
+          { id: 'v1', type: 'video', isMuted: true, duration: 5 } as any,
+          { id: 'v2', type: 'video', isMuted: true, duration: 5 } as any,
+        ],
+        totalDuration: 10,
+      });
+
+      useMediaStore.getState().setAllVideosMuted(false);
+
+      const { mediaItems } = useMediaStore.getState();
+      expect(mediaItems.every((m) => m.isMuted === false)).toBe(true);
     });
   });
 
@@ -374,6 +413,372 @@ describe('mediaStore', () => {
       
       const { mediaItems } = useMediaStore.getState();
       expect(mediaItems[0].duration).toBeGreaterThanOrEqual(0.5);
+    });
+  });
+
+  describe('video thumbnail mode', () => {
+    it('setVideoDuration initializes auto thumbnail at +0.2s', () => {
+      useMediaStore.setState({
+        mediaItems: [
+          {
+            id: 'a',
+            type: 'video',
+            duration: 0,
+            originalDuration: 0,
+            trimStart: 0,
+            trimEnd: 0,
+            thumbnailMode: 'auto',
+          } as any,
+        ],
+        totalDuration: 0,
+      });
+
+      useMediaStore.getState().setVideoDuration('a', 10);
+      const item = useMediaStore.getState().mediaItems[0];
+      expect(item.thumbnailMode).toBe('auto');
+      expect(item.thumbnailSourceTime).toBeCloseTo(0.2);
+    });
+
+    it('setVideoThumbnailManual switches to manual and stores source time', () => {
+      useMediaStore.setState({
+        mediaItems: [
+          {
+            id: 'a',
+            type: 'video',
+            duration: 10,
+            originalDuration: 10,
+            trimStart: 0,
+            trimEnd: 10,
+            thumbnailMode: 'auto',
+            thumbnailSourceTime: 0.2,
+          } as any,
+        ],
+      });
+
+      const ok = useMediaStore.getState().setVideoThumbnailManual('a', 3.5);
+      expect(ok).toBe(true);
+      const item = useMediaStore.getState().mediaItems[0];
+      expect(item.thumbnailMode).toBe('manual');
+      expect(item.thumbnailSourceTime).toBeCloseTo(3.5);
+    });
+
+    it('rejects manual set outside trim range without changing mode', () => {
+      useMediaStore.setState({
+        mediaItems: [
+          {
+            id: 'a',
+            type: 'video',
+            duration: 5,
+            originalDuration: 10,
+            trimStart: 2,
+            trimEnd: 7,
+            thumbnailMode: 'auto',
+            thumbnailSourceTime: 2.2,
+          } as any,
+        ],
+      });
+
+      const ok = useMediaStore.getState().setVideoThumbnailManual('a', 1.0);
+      expect(ok).toBe(false);
+      const item = useMediaStore.getState().mediaItems[0];
+      expect(item.thumbnailMode).toBe('auto');
+      expect(item.thumbnailSourceTime).toBeCloseTo(2.2);
+    });
+
+    it('resetVideoThumbnailToAuto recomputes from current trim start', () => {
+      useMediaStore.setState({
+        mediaItems: [
+          {
+            id: 'a',
+            type: 'video',
+            duration: 6,
+            originalDuration: 10,
+            trimStart: 2,
+            trimEnd: 8,
+            thumbnailMode: 'manual',
+            thumbnailSourceTime: 5,
+          } as any,
+        ],
+      });
+
+      useMediaStore.getState().resetVideoThumbnailToAuto('a');
+      const item = useMediaStore.getState().mediaItems[0];
+      expect(item.thumbnailMode).toBe('auto');
+      expect(item.thumbnailSourceTime).toBeCloseTo(2.2);
+    });
+
+    it('trim out of manual range falls back to auto', () => {
+      useMediaStore.setState({
+        mediaItems: [
+          {
+            id: 'a',
+            type: 'video',
+            duration: 10,
+            originalDuration: 10,
+            trimStart: 0,
+            trimEnd: 10,
+            thumbnailMode: 'manual',
+            thumbnailSourceTime: 1,
+          } as any,
+        ],
+        totalDuration: 10,
+      });
+
+      useMediaStore.getState().updateVideoTrim('a', 'start', 3);
+      const item = useMediaStore.getState().mediaItems[0];
+      expect(item.thumbnailMode).toBe('auto');
+      expect(item.thumbnailSourceTime).toBeCloseTo(3.2);
+    });
+
+    it('trim keeps manual when still in range', () => {
+      useMediaStore.setState({
+        mediaItems: [
+          {
+            id: 'a',
+            type: 'video',
+            duration: 10,
+            originalDuration: 10,
+            trimStart: 0,
+            trimEnd: 10,
+            thumbnailMode: 'manual',
+            thumbnailSourceTime: 5,
+          } as any,
+        ],
+        totalDuration: 10,
+      });
+
+      useMediaStore.getState().updateVideoTrim('a', 'start', 2);
+      const item = useMediaStore.getState().mediaItems[0];
+      expect(item.thumbnailMode).toBe('manual');
+      expect(item.thumbnailSourceTime).toBeCloseTo(5);
+    });
+  });
+
+  describe('project poster', () => {
+    it('setProjectPosterManual stores mode, time, and image', () => {
+      useMediaStore.getState().setProjectPosterManual(
+        3.5,
+        'data:image/jpeg;base64,xx',
+        'portrait',
+      );
+      const s = useMediaStore.getState();
+      expect(s.projectPosterMode).toBe('manual');
+      expect(s.projectPosterTimelineTime).toBeCloseTo(3.5);
+      expect(s.projectPosterDataUrl).toBe('data:image/jpeg;base64,xx');
+      expect(s.projectPosterAspectRatio).toBe('portrait');
+    });
+
+    it('resetProjectPosterToAuto uses timeline 0.2 and optional image', () => {
+      useMediaStore.getState().setProjectPosterManual(
+        5,
+        'data:image/jpeg;base64,old',
+        'landscape',
+      );
+      useMediaStore.getState().resetProjectPosterToAuto(
+        12,
+        'data:image/jpeg;base64,auto',
+        'portrait',
+      );
+      const s = useMediaStore.getState();
+      expect(s.projectPosterMode).toBe('auto');
+      expect(s.projectPosterTimelineTime).toBeCloseTo(0.2);
+      expect(s.projectPosterDataUrl).toBe('data:image/jpeg;base64,auto');
+      expect(s.projectPosterAspectRatio).toBe('portrait');
+    });
+
+    it('reconcileProjectPosterAspectRatio resets an incompatible manual poster to auto', () => {
+      useMediaStore.getState().setProjectPosterManual(
+        4,
+        'data:image/jpeg;base64,landscape',
+        'landscape',
+      );
+
+      const reset = useMediaStore
+        .getState()
+        .reconcileProjectPosterAspectRatio('portrait', 20);
+      const s = useMediaStore.getState();
+
+      expect(reset).toBe(true);
+      expect(s.projectPosterMode).toBe('auto');
+      expect(s.projectPosterTimelineTime).toBeCloseTo(0.2);
+      expect(s.projectPosterDataUrl).toBeNull();
+      expect(s.projectPosterAspectRatio).toBe('portrait');
+    });
+
+    it('reconcileProjectPosterAspectRatio preserves a compatible manual poster', () => {
+      useMediaStore.getState().setProjectPosterManual(
+        4,
+        'data:image/jpeg;base64,portrait',
+        'portrait',
+      );
+
+      const reset = useMediaStore
+        .getState()
+        .reconcileProjectPosterAspectRatio('portrait', 20);
+      const s = useMediaStore.getState();
+
+      expect(reset).toBe(false);
+      expect(s.projectPosterMode).toBe('manual');
+      expect(s.projectPosterTimelineTime).toBe(4);
+      expect(s.projectPosterDataUrl).toBe('data:image/jpeg;base64,portrait');
+      expect(s.projectPosterAspectRatio).toBe('portrait');
+    });
+
+    it('reconcileProjectPosterAspectRatio clears auto image for recapture in the new ratio', () => {
+      useMediaStore.getState().resetProjectPosterToAuto(
+        20,
+        'data:image/jpeg;base64,landscape-auto',
+        'landscape',
+      );
+
+      const reset = useMediaStore
+        .getState()
+        .reconcileProjectPosterAspectRatio('portrait', 20);
+      const s = useMediaStore.getState();
+
+      expect(reset).toBe(false);
+      expect(s.projectPosterMode).toBe('auto');
+      expect(s.projectPosterDataUrl).toBeNull();
+      expect(s.projectPosterAspectRatio).toBe('portrait');
+    });
+  });
+
+  describe('duplicateMediaItem', () => {
+    it('should insert an independent copy right after the source item', async () => {
+      const { addMediaItems } = useMediaStore.getState();
+      const fileA = new File(['aaa'], 'a.mp4', { type: 'video/mp4' });
+      const fileB = new File(['bbb'], 'b.mp4', { type: 'video/mp4' });
+      await addMediaItems([fileA, fileB]);
+
+      const [itemA] = useMediaStore.getState().mediaItems;
+      useMediaStore.getState().updateMediaItem(itemA.id, {
+        trimStart: 1,
+        trimEnd: 4,
+        duration: 3,
+        originalDuration: 10,
+        scale: 1.5,
+        volume: 0.8,
+      });
+
+      useMediaStore.getState().duplicateMediaItem(itemA.id);
+
+      const items = useMediaStore.getState().mediaItems;
+      expect(items).toHaveLength(3);
+      // 複製は元の直後に挿入される
+      expect(items[0].id).toBe(itemA.id);
+      const copy = items[1];
+      expect(copy.id).not.toBe(itemA.id);
+      expect(copy.url).not.toBe(items[0].url);
+      expect(copy.file).toBe(items[0].file);
+      // 設定が引き継がれる
+      expect(copy.trimStart).toBe(1);
+      expect(copy.trimEnd).toBe(4);
+      expect(copy.scale).toBe(1.5);
+      expect(copy.volume).toBe(0.8);
+      // 開閉/ロック状態は複製しない
+      expect(copy.isTransformOpen).toBe(false);
+      expect(copy.isLocked).toBe(false);
+      // totalDuration が再計算される
+      expect(useMediaStore.getState().totalDuration).toBeCloseTo(3 + 3 + items[2].duration);
+    });
+
+    it('should do nothing for unknown id', async () => {
+      const { addMediaItems } = useMediaStore.getState();
+      await addMediaItems([new File(['x'], 'x.mp4', { type: 'video/mp4' })]);
+      useMediaStore.getState().duplicateMediaItem('missing');
+      expect(useMediaStore.getState().mediaItems).toHaveLength(1);
+    });
+  });
+
+  describe('rotateClip / resetTransform(rotation)', () => {
+    it('cycles rotation 0 → 90 → 180 → 270 → 0 on repeated calls', async () => {
+      const { addMediaItems, rotateClip } = useMediaStore.getState();
+      await addMediaItems([new File(['x'], 'x.mp4', { type: 'video/mp4' })]);
+      const id = useMediaStore.getState().mediaItems[0].id;
+
+      expect(useMediaStore.getState().mediaItems[0].rotation).toBe(0);
+      rotateClip(id);
+      expect(useMediaStore.getState().mediaItems[0].rotation).toBe(90);
+      rotateClip(id);
+      expect(useMediaStore.getState().mediaItems[0].rotation).toBe(180);
+      rotateClip(id);
+      expect(useMediaStore.getState().mediaItems[0].rotation).toBe(270);
+      rotateClip(id);
+      expect(useMediaStore.getState().mediaItems[0].rotation).toBe(0);
+    });
+
+    it('normalizes a legacy item without rotation before advancing', async () => {
+      const { addMediaItems, rotateClip } = useMediaStore.getState();
+      await addMediaItems([new File(['x'], 'x.mp4', { type: 'video/mp4' })]);
+      const id = useMediaStore.getState().mediaItems[0].id;
+      // 旧データ相当: rotation を未定義に戻す
+      useMediaStore.setState((s) => ({
+        mediaItems: s.mediaItems.map((m) =>
+          m.id === id ? { ...m, rotation: undefined } : m
+        ),
+      }));
+
+      rotateClip(id);
+      expect(useMediaStore.getState().mediaItems[0].rotation).toBe(90);
+    });
+
+    it('reset(rotation) returns rotation to 0 without touching scale/position', async () => {
+      const { addMediaItems, rotateClip, updateScale, updatePosition, resetTransform } =
+        useMediaStore.getState();
+      await addMediaItems([new File(['x'], 'x.mp4', { type: 'video/mp4' })]);
+      const id = useMediaStore.getState().mediaItems[0].id;
+
+      rotateClip(id);
+      rotateClip(id);
+      updateScale(id, 1.5);
+      updatePosition(id, 'x', 40);
+      expect(useMediaStore.getState().mediaItems[0].rotation).toBe(180);
+
+      resetTransform(id, 'rotation');
+      const item = useMediaStore.getState().mediaItems[0];
+      expect(item.rotation).toBe(0);
+      expect(item.scale).toBe(1.5);
+      expect(item.positionX).toBe(40);
+    });
+  });
+
+  describe('updateBlur / resetTransform(blur)', () => {
+    it('カードごとにぼかしを更新し、0〜30の範囲へ収める', async () => {
+      const { addMediaItems } = useMediaStore.getState();
+      await addMediaItems([
+        new File(['a'], 'a.png', { type: 'image/png' }),
+        new File(['b'], 'b.png', { type: 'image/png' }),
+      ]);
+      const [first, second] = useMediaStore.getState().mediaItems;
+
+      expect(first.blur).toBe(0);
+      useMediaStore.getState().updateBlur(first.id, 18);
+      expect(useMediaStore.getState().mediaItems[0].blur).toBe(18);
+      expect(useMediaStore.getState().mediaItems[1].blur).toBe(second.blur);
+
+      useMediaStore.getState().updateBlur(first.id, 100);
+      expect(useMediaStore.getState().mediaItems[0].blur).toBe(30);
+      useMediaStore.getState().updateBlur(first.id, -5);
+      expect(useMediaStore.getState().mediaItems[0].blur).toBe(0);
+    });
+
+    it('ぼかしだけをリセットし、位置・サイズ・回転は維持する', async () => {
+      const { addMediaItems } = useMediaStore.getState();
+      await addMediaItems([new File(['x'], 'x.mp4', { type: 'video/mp4' })]);
+      const id = useMediaStore.getState().mediaItems[0].id;
+
+      useMediaStore.getState().updateScale(id, 1.5);
+      useMediaStore.getState().updatePosition(id, 'x', 40);
+      useMediaStore.getState().rotateClip(id);
+      useMediaStore.getState().updateBlur(id, 14);
+      useMediaStore.getState().resetTransform(id, 'blur');
+
+      expect(useMediaStore.getState().mediaItems[0]).toMatchObject({
+        blur: 0,
+        scale: 1.5,
+        positionX: 40,
+        rotation: 90,
+      });
     });
   });
 });
