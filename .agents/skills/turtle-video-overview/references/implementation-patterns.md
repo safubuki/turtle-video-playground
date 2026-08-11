@@ -3653,3 +3653,171 @@ export 終了（成功/失敗/中断）
   - 逆に hold 系の抑止を外すと、Android のブラックアウト（13-x の hold 対策）や export 直後の黒点滅が再発するため、`shouldClearPreviewCanvas()` の早期 return 順序を変えない。
   - apple-safari には Android / post-export の hold 抑止が無いため、該当引数は `false` 固定で渡す。フレーバー固有の抑止条件を共通関数側へ持ち込まない。
   - 自動回帰は `previewCanvasClear.test.ts`（13ケース）で固定。前フレーム保持の各ケースと、終端ガード下でもクリアされることの両方を検証している。
+
+### 13-191. standard export は `latencyMode=realtime` を明示し、VideoEncoder の周期的な処理待ちを減らす
+
+- **ファイル**: `src/utils/videoEncoderConfig.ts`, `src/flavors/standard/export/exportEngine.ts`, `src/test/videoEncoderConfig.test.ts`
+- **対象 flavor**: **standard（Android / PC）のみ**。apple-safari runtime、壁時計 dilation、native 1x 連続再生、backpressure pause/resume、queue 上限、bitrate は変更しない。
+- **実機ログで確認した問題（2026-08-10 / Windows 11 / Edge 151 / HD 30fps）**:
+  - 84.36秒・2531フレームのexportで、`encodeQueueSize` が90へ達して30までdrainする停止が20回発生した。停止は合計58.07秒（平均2.90秒、最大3.59秒）で、映像処理全体は143.84秒だった。
+  - Canvas描画は平均1.43ms、`VideoEncoder.encode()` 呼び出しは平均0.02ms、rAFは平均16.83msであり、メインスレッド描画ではなく**非同期VideoEncoder処理**がボトルネックだった。
+  - `prefer-hardware` は交渉成功していたが `latencyMode` は未指定だった。WebCodecs仕様の既定値は `quality` であり、従来コメントの「未指定=realtime相当」は誤りだった。
+- **対策**:
+  - 設定候補を `prefer-hardware + realtime` → `no-preference + realtime` → 従来の `prefer-hardware` → 従来の `no-preference` → baseline の順に交渉する。
+  - `realtime` が未対応でも従来候補を残す。`isConfigSupported()` の正規化結果が明示値を省略しても、候補へマージして `realtime` / AVCC 指定を失わない。
+  - 採用した `latencyMode` を設定ログへ追加する。backpressure停止回数・合計/最大停止時間を `[DIAG-ENCODER-PRESSURE]` へ記録し、同期APIの処理時間だけを見て「healthy」と誤診しない。
+  - flush後に投入フレーム数と出力チャンク数を比較し、`realtime` 実装がフレームを落とした場合は `[DIAG-7b] VideoEncoder 出力フレーム欠落を検出` を残す。
+- **守る不変条件**:
+  - `latencyMode:'quality'` を明示しない。**未指定も仕様上はquality**なので、低遅延を意図する候補では必ず `realtime` を明示する。
+  - 速度改善を理由に動画export全体のフレーム駆動化、毎フレームseek、次動画常時prefetch、1tickクランプを再導入しない。
+  - queue 30/90、bitrate、CFR timestamp、動画と時計を同時停止する13-153の安全弁を弱めない。
+  - `realtime` は低遅延優先のヒントなので、実機再検証では処理時間だけでなく `outputGap=0`、冒頭・境界・全体の滑らかさ、後半黒画面なしを同時に確認する。
+
+### 13-192. standard export の WebCodecs encoder は全終了経路で明示解放し、次回 export へ持ち越さない
+
+- **ファイル**: `src/utils/webCodecsEncoderLifecycle.ts`, `src/flavors/standard/export/exportEngine.ts`, `src/test/webCodecsEncoderLifecycle.test.ts`
+- **対象 flavor**: **standard（Android / PC）のみ**。apple-safari runtime、動画タイムライン、native 1x 連続再生、backpressure の queue 30/90、bitrate、CFR timestamp は変更しない。
+- **2回目以降の実機ログで確認した問題（2026-08-10 / Windows 11 / Edge 151 / HD 30fps）**:
+  - 13-191 適用後も、84.36秒・2531フレームの2回目以降のexportで backpressure 待機が18回、合計54.65秒、最大3.63秒発生し、映像処理全体は139.76秒だった。`prefer-hardware + realtime` の交渉は成功し、`outputGap=0` でも、周期停止は十分には解消していなかった。
+  - 通常の standard export は `VideoEncoder` / `AudioEncoder` を生成して flush していたが、成功・失敗・中断のいずれでも `close()` せず、終端 `finally` には「GCに任せる」と記載されていた。キャプション専用 offline encode は既に明示 close しており、通常経路だけ寿命管理が欠けていた。
+  - 未close encoder は codec system resources を次回開始まで保持し得る。さらに encoder の output callback が muxer と完成出力バッファを参照するため、前回セッションが回収されるまで次回の encoder と資源競合する。ブラウザ再読込後の初回は良いが、同一画面の2回目以降で悪化する再現条件と一致する。
+- **対策**:
+  - active な video/audio encoder と所有 `exportSessionId` を ref へ保持し、成功・失敗・中断の全経路から `closeWebCodecsEncoderSafely()` で明示解放する。
+  - user cancel / supersede / unmount 系は abort 後に即時 close する。終端 `finally` でも必ず close し、呼び出しは冪等にする。
+  - 古いセッションの遅延 `finally` が新しいセッションを閉じないよう、`session-finally` では `exportSessionId` の所有権が一致する場合だけ解放する。新規 encoder 作成前に残留があれば防御的に解放する。
+  - `[DIAG-ENCODER-LIFECYCLE] WebCodecs encoderを解放` に reason と video/audio の close status を記録する。正常完了では `reason='session-finally'`、両方 `closed`（既にブラウザ側で閉じていれば `already-closed`）を期待する。
+- **添付MP4の判定**:
+  - 映像2531フレーム・音声3955チャンク、映像84.359392秒・音声84.359396秒で A/V 尺は一致し、ログも `outputGap=0`、末尾補完0、backpressure drop 0。backpressure の18停止時刻と、フレーム解析で見つかった静止区間は大半が一致せず、周期停止がそのまま出力MP4へ焼き込まれた証拠はない。
+  - 41〜44秒台の静止検出は1〜1.5秒の短尺セグメント境界群、80〜82秒台の同一フレーム列は終盤素材内に集中している。出力全体の周期停止とは区別して扱う。
+- **守る不変条件**:
+  - 再実行速度改善を理由に、動画export全体のフレーム駆動化、毎フレームseek、次動画常時prefetch、1tickクランプを再導入しない。
+  - close は必ず flush/finalize の完了後、または abort 後に行う。正常処理中の encoder を先に閉じて出力チャンクを欠落させない。
+  - 実機再検証は同じプロジェクトを**画面再読込なしで最低3回連続export**し、各回の `[DIAG-ENCODER-PRESSURE]`、`[DIAG-ENCODER-LIFECYCLE]`、`[DIAG-7b] outputGap`、MP4のA/V尺、冒頭・境界・後半の滑らかさを比較する。
+- **自動回帰**: lifecycle 7ケースを含む `npm run test:run` 1331件、`npm run typecheck`、`npm run build` が成功。lint は既存の `src/utils/narrationDelivery.ts` の `no-useless-escape` 2件で失敗し、今回差分の新規エラーはない。
+
+### 13-193. standard export はプリレンダリング音声を完全排出してから映像タイムラインを開始する
+
+- **ファイル**: `src/utils/webCodecsEncoderLifecycle.ts`, `src/flavors/standard/export/exportEngine.ts`, `src/test/webCodecsEncoderLifecycle.test.ts`
+- **対象 flavor**: **standard（Android / PC）のプリレンダリング音声パスのみ**。apple-safari、live audio fallback、動画タイムライン、native 1x 連続再生、queue 30/90、bitrate、CFR timestamp は変更しない。
+- **13-192 後の実機ログで確定した残存問題（2026-08-10 / Windows 11 / Edge 151 / HD 30fps）**:
+  - encoder の明示解放は正常に働き、同じ84.36秒・2531フレームの処理待ちは **18回 / 合計54.65秒 / 139.76秒** から **3回 / 合計8.55秒 / 93.04秒** まで改善した。完了時は video/audio とも `closed` であり、残存症状を前回encoderの持ち越しだけで説明してはならない。
+  - `feedPreRenderedAudio()` は989個の `AudioData` を同期投入し、直後の `AudioEncoder.encodeQueueSize` は984だった。その出力は3,955 AAC chunkとなり、12:49:30.576〜12:49:34.186の約3.6秒間、映像ループと同時に main thread 上の output callback / muxer追加 / 診断ログを実行していた。
+  - 添付MP4の30fps全フレーム解析では、**1.367〜1.467秒、1.667〜1.767秒、2.033〜2.133秒** に連続同一フレームを検出し、直後の隣接画面差分は前回出力の約2倍まで跳ねた。ユーザーが見た「一瞬止まり、その後早送りに見える」と一致する。
+  - `[DIAG-215]` は `distinctRenderedFrames=2531` / `renderSkipCount=0` を healthy と判定したが、これは timeline の frame index が連番だったという意味にすぎない。`HTMLVideoElement` のデコード画面だけが止まったまま Canvas を連番で取り込むケースは検出できない。
+- **根本原因**:
+  - `offlineAudioDone=true` は音声データを **AudioEncoderへ投入し終えた時点**で立てており、エンコード出力の完了を意味していなかった。
+  - その状態で `onAudioPreRenderComplete` が映像ループを開始するため、音声3,955 callbackと動画のdecode / Canvas draw / VideoEncoderが競合した。rAF自体は約60fpsで動いても、参照元videoの画だけが止まり、同一画の連続と後続内容へのジャンプがMP4へ焼き込まれた。初期VideoEncoder queueも膨らみ、冒頭側のbackpressure停止へつながった。
+- **対策**:
+  - プリレンダリング音声をfeedした直後に `AudioEncoder.flush()` を待ち、全output callbackとmuxer追加が完了してから `offlineAudioDone=true` / `onAudioPreRenderComplete` へ進む。
+  - flush待機は `AbortSignal` とraceし、cancel / supersede / unmount時に待ち続けない。キャンセル以外のflush失敗は握り潰さずexport失敗として伝える。
+  - `standard.export.audioPreRenderDrained` に排出時間、output chunk/bytes、queue sizeを記録する。正常時は映像開始前に `encodeQueueSize=0` を期待する。
+  - 音声output中の進捗ログを50 chunkごとから500 chunkごとへ減らし、診断可能性を残しながら高頻度のstore/console更新を抑える。最終のchunk数・bytes・A/V終端診断は従来どおり残す。
+- **守る不変条件**:
+  - backpressureは映像欠落を防ぐ安全弁なので、停止を隠すためにqueue 30/90やtimeline/video同時pauseを外さない。本対策はqueueへ到達する前の音声・映像競合を除く。
+  - 音声のサンプル数、128kbps AAC設定、終端clamp、映像30fps、6Mbps等の解像度別bitrate、CFR timestampを変更しない。
+  - `shouldPreRenderAudio` がfalseのtrack-processor / script-processor経路を事前flushしない。これらは映像と同時に音声を取得する必要がある。
+  - 診断でframe indexが連番でも出力内容が滑らかとは限らない。実害報告時はMP4の全フレーム差分も確認する。
+- **自動回帰**: 音声flush完了まで境界を解放しないこと、未完了flushをabortできること、非abortエラーを伝播することを `webCodecsEncoderLifecycle.test.ts` で固定。エクスポート周辺113テスト、全1334テスト、`npm run typecheck`、`npm run build` が成功。lintは既存の `src/utils/narrationDelivery.ts` の `no-useless-escape` 2件だけで失敗し、今回差分の新規エラーはない。
+- **実機再検証（必須）**: 同一プロジェクトを画面再読込なしで最低3回連続exportし、各回で (1) `standard.export.audioPreRenderDrained` が `[DIAG-READY]` より前かつqueue 0、(2) `[DIAG-ENCODER-PRESSURE]` の回数・合計停止時間が基準3回/8.55秒以下、(3) MP4冒頭0〜3秒に上記の連続同一フレームと直後ジャンプがない、(4) `outputGap=0`、2531フレーム、A/V終端差1ms以内を確認する。
+
+### 13-194. standard export のプリレンダリング音声は映像を完全排出した後にencodeする
+
+- **ファイル**: `src/utils/webCodecsEncoderLifecycle.ts`, `src/flavors/standard/export/exportEngine.ts`, `src/test/webCodecsEncoderLifecycle.test.ts`
+- **対象 flavor**: **standard（Android / PC）のプリレンダリング音声パスのみ**。apple-safari、track-processor / script-processor、プレビュー、動画タイムライン、native 1x連続再生、queue 30/90、bitrate、CFR timestampは変更しない。
+- **13-193 の実機評価（2026-08-10 / Windows 11 / Edge 151 / HD 30fps）**:
+  - 音声を映像前に完全排出した出力MP4は、映像2531フレーム・音声3955チャンク、A/Vとも84.359秒、`outputGap=0`を維持した。全フレーム解析でも13-193以前にあった冒頭1〜2秒台の短い同一フレーム列が消え、**出力動画の冒頭乱れには効果があった**。
+  - 一方、VideoEncoderのconfigureから映像開始までが0.409秒から5.917秒へ延びた。backpressureは13-192直後の3回 / 合計8.55秒から15回 / 合計42.38秒へ悪化し、実効映像処理は27.2fpsから19.8fps、全体は93.04秒から127.83秒になった。
+  - Canvas描画平均1.47ms、`VideoEncoder.encode()`平均0.01ms、rAF平均59.73fpsで、同期描画やプレビューloopではなく非同期VideoEncoder排出が待ち時間の実体だった。したがってqueue閾値を広げても総処理時間は短くならず、メモリとフレーム欠落リスクだけが増える。
+- **根本原因と判断**:
+  - 13-193は音声と映像の同時実行を止めた点は正しかったが、**configured済みVideoEncoderを長尺音声のAAC encode / muxer処理中に数秒idleへ置く順序**が性能を後退させた。
+  - 音声・映像の並走へ戻すと出力動画の冒頭乱れが再発し得るため、直列化は維持し、順序だけを「映像→音声」へ変更する。音声bufferのOfflineAudioContext生成は従来どおり映像開始前に完了させる。
+- **対策**:
+  - `ensurePreRenderedAudioBuffer()` の結果を保持し、映像loop開始前にはAudioEncoderへ投入しない。VideoEncoderは準備直後から連続稼働させる。
+  - 映像フレームを全投入後、`VideoEncoder.flush()`で全output callback / muxer追加を完了してから、保持した音声bufferを`feedPreRenderedAudio()`へ渡し、続けて`AudioEncoder.flush()`する。
+  - `runVideoThenAudioEncoderPhases()`で **video flush → audio feed → audio flush** の順序とAbortSignalを共通化する。`standard.export.audioPreRenderDeferred` / `standard.export.videoPhaseDrained` / `standard.export.audioPreRenderDrained`で実機上の各境界を診断できるようにする。
+- **品質・デグレ防止**:
+  - MP4 muxerへ渡す映像・音声chunkの内容、timestamp、bitrate、サンプル数、終端clamp / paddingは変更しない。トラック間の投入順だけを変え、各encoderをflushしてから次フェーズへ進むため、並走時の参照元video停止を再発させない。
+  - 長尺音声のAAC処理は映像完了後に数秒まとまって見える可能性がある。これは周期停止ではなくファイル確定前の直列音声処理であり、出力URLができるまでは既存UIの「保存ファイル作成中」を維持する。
+  - VideoEncoder単体の実効性能が30fps未満の端末では、フレーム欠落を防ぐbackpressure待機が残り得る。その場合は品質を守るための端末依存待機として扱い、queue 30/90、timeline/video同時pause、bitrateを速度目的で弱めない。
+- **自動回帰**: video flush完了前にaudio feedしないこと、audio flush完了前に次へ進まないことを含むlifecycle 11ケース、エクスポート・プレビュー周辺114テスト、全1335テスト、`npm run typecheck`、`npm run build`が成功。lintは既存の`src/utils/narrationDelivery.ts`の`no-useless-escape` 2件だけで失敗し、今回差分の新規errorはない。
+- **実機再検証（必須）**: 同一プロジェクトを画面再読込なしで最低3回連続exportする。(1) `audioPreRenderDeferred`が`[DIAG-READY]`より前、(2) `videoPhaseDrained`が`[DIAG-4]`より前、(3) `[DIAG-ENCODER-PRESSURE]`の回数・合計停止時間が15回 / 42.38秒から減る、(4) `outputGap=0`、2531フレーム、A/V終端差1ms以内、(5) MP4冒頭・境界・後半の滑らかさを確認する。単体VideoEncoderでも15回前後の待機が残る場合は、現行画質とフレーム完全性を保つ範囲の追加最適化余地は小さいと判断する。
+
+### 13-195. export後の共有media再マウントは旧DOM参照を破棄し、post-export preview guardを次回exportへ持ち込まない
+
+- **ファイル**: `src/components/TurtleVideo.tsx`, `src/components/turtle-video/mediaRemount.ts`, `src/flavors/standard/preview/usePreviewEngine.ts`, `src/test/mediaRemount.test.ts`, `src/test/strandedPreviewVideoReset.test.ts`, `src/test/turtleVideoExportWiring.test.tsx`
+- **対象 flavor**: 主因はstandardのPC連続export。共有mediaの再マウント境界は`TurtleVideo`にあるため、通常プレビュー停止とapple-safari固有exportを変えない条件を守る。
+- **13-194 後の実機評価（2026-08-11 / Windows 11 / Edge 151 / HD 30fps / 3回目）**:
+  - `audioPreRenderDeferred` → 映像 → `videoPhaseDrained` → 音声feed/flushの順序は正しく、映像2531フレーム・音声3955チャンク、A/Vとも84.359秒、`outputGap=0`だった。前回の音声・映像競合へは戻っていない。
+  - backpressureは9回 / 合計24.384秒 / 最大3.543秒まで減ったが、`[DIAG-215]`は`submittedFrameCount=2531`, `distinctRenderedFrames=2357`, `duplicateSubmissionCount=174`, `effectiveRenderFps=20.17`を記録した。全フレーム解析でも9.567〜12.000秒の約2.43秒を含む静止区間があり、出力フレーム数が連番でも参照元videoの内容停止は残っていた。
+  - export完了時の`preview.postExport.mediaRemount.wait result=ready`は01:17:17.453に出た一方、新しい12個のvideoのロード完了は01:17:17.911〜18.234だった。待機処理がReact commit前の**古い`mediaElementsRef`**（readyState済み）を見て、約0.46秒早く偽のreadyを返していた。
+- **根本原因**:
+  - `setReloadKey()`前に旧mediaをpauseしても`mediaElementsRef.current`を空にしていなかったため、再マウント待機が新DOMではなく旧DOMのreadyStateで成立した。結果として完了直後の復旧が実質未完了のまま次回exportへ進み得た。
+  - `exportRanSinceLastPreviewRef`はexport後の通常プレビューを保護するguardだが、`canRequestPlay`で`_isExporting`を除外していなかった。2回目以降のexportでもreadyState 1のvideoに対する`play()`を抑止し、参照元画面の停止と連続同一フレームを助長した。
+  - 生成済みexportを停止ボタンで閉じる経路はURL/UIだけを消し、共有decoderを明示的には初回相当へ戻していなかった。
+- **対策**:
+  - `releaseSharedMediaElementsForRemount()`で旧video/audioをpauseし、`mediaElementsRef.current`を空registryへ差し替えてから`setReloadKey()`する。待機はReactが登録した新DOM要素だけを対象にし、metadata取得後に各`trimStart`へseekする。
+  - post-export guardによるplay抑止は`!isExporting`の通常プレビューだけに限定する。guard自体と「45 drawable frame後にclear」は維持し、プレビューのdecoder wedge対策を弱めない。
+  - 停止ボタンでは、生成済み`exportUrl`があった場合だけ共有mediaを再マウントする。通常プレビューの停止では再マウントせず、既存要素・キャッシュを再利用する。export完了直後の既存eager remountも同じ修正版を通るため、停止ボタンを押さず連続exportする経路も復旧対象になる。
+  - `preview.postExport.mediaRemount.wait`へ`previousElementCount`, `pausedMediaCount`, `durationMs`を追加し、旧要素解放と新要素待機を実機ログで判別できるようにする。
+- **守る不変条件**:
+  - 映像30fps、解像度別bitrate、CFR timestamp、queue 30/90、backpressure時のtimeline/video同時pause、映像→音声flush順、MP4 muxer入力は変更しない。速度目的でフレーム欠落や画質低下を許容しない。
+  - 通常プレビューの停止・再生ではmediaを再マウントしない。export完了、export中断、生成済みexportを停止で閉じる場合だけdecoderを作り直す。
+  - 再マウント完了判定より前に旧registryを必ず空にする。旧要素のreadyStateを新要素のreadyとして流用しない。
+- **自動回帰**: 旧video/audioの停止と空registryへの差し替え、preview時のguard維持とexport時の除外、生成済みexport停止時だけの再マウントを含む対象91テスト、全1341テスト、`npm run typecheck`、`npm run build`が成功。lintは既存の`src/utils/narrationDelivery.ts`の`no-useless-escape` 2件だけで失敗し、今回差分の新規errorはない。
+- **実機再検証（必須）**: 同一プロジェクトを画面再読込なしで最低3回連続exportする。各回で (1) 新videoロード後に`mediaRemount.wait result=ready`となり`previousElementCount`と`durationMs`が記録される、(2) 2・3回目の`play()失敗`と`duplicateSubmissionCount`が再発しない、(3) backpressure回数・合計停止時間が3回を通じて悪化しない、(4) `outputGap=0`、2531フレーム、A/V終端差1ms以内、(5) MP4の9.5〜12秒を含む全区間に意図しない静止と直後ジャンプがないことを確認する。
+
+### 13-196. 連続exportに残る周期停止はVideoEncoderの持続処理性能による品質保護待機として扱う
+
+- **対象 flavor**: standard（Windows / Android）。映像30fps、解像度別bitrate、CFR timestamp、queue 30/90、backpressure時のtimeline/video同時pauseを維持する。
+- **13-195 後の実機評価（2026-08-11 / Surface / Windows 11 / Edge 151 / HD 30fps / 約19.51秒）**:
+  - 動画2本だけの短い構成でも3回連続exportで再現したため、タイムラインの長さ・素材数・複雑さは主因ではない。
+  - 1回目は586フレームを26.28秒で処理し、backpressureは1回 / 合計2.678秒 / 実効22.47fpsだった。2・3回目は各約32.14秒、4回 / 合計約11.1秒 / 実効18.31fpsでほぼ一致した。
+  - 各停止はVideoEncoder queueが90へ達した時点で始まり、30まで排出した約2.7〜2.8秒後に再開していた。`prefer-hardware-realtime`、`latencyMode=realtime`の交渉は成功し、`VideoEncoder.encode()`呼出しとCanvas描画は軽いため、待ち時間の実体は非同期VideoEncoderの持続処理性能である。
+  - JS heapは約18MB / limit約4.19GBで余裕があり、メモリ枯渇ではない。完了・生成済みexport停止後のmedia再マウントはいずれも約40〜42msで新要素readyまで完了し、encoderも各sessionでvideo/audioともcloseされた。2・3回目が同じ待機量なので、前回decoder/encoderの未解放は残存原因ではない。
+- **完成MP4の判定**:
+  - 3本とも映像586フレーム、H.264 Main、1280x720、30fps、尺19.510秒で、AAC音声尺も一致した。`outputGap=0`、末尾補完0、backpressure drop 0を維持した。
+  - mux後の`[DIAG-FPS]`は`expectedFrameRate=30`と`actualMuxFrameRate`を比較する。これは固定30fps出力の検証専用で、素材FPSの選択には使わない。
+  - 30fps相当の全フレーム解析（586サンプル、freeze threshold 0.001、最小0.1秒）で意図しない同一フレーム停止は3本とも検出されなかった。したがってexport中の停止は完成動画へ焼き込まれず、フレームを欠落させないためにtimelineと参照元videoを同時停止した結果である。
+- **判断**:
+  - 現行の画質・30fps・フレーム完全性を固定したまま、アプリ側だけでこの待機を確実に短縮できる根拠はない。端末のcodec処理が30fps未満なら、リアルタイム供給との速度差は必ずどこかで待つ必要がある。
+  - queue上限を広げても同じ排出待ちがflush時へ移るだけで総時間は短くならず、GPUメモリ使用量と欠落・ハングの危険が増える。queue上限を下げると停止回数だけ増える。
+  - backpressure中にtimelineだけ進める、videoだけ再生する、フレームを破棄する、末尾Canvasで不足分を埋める変更は禁止。過去の「停止後に早送りに見える」「同一フレーム」「後半黒画面」を再発させる。
+  - fps・解像度・bitrate低下、software encoder優先、GOP延長は速度改善候補になり得るが、画質・圧縮特性・シーク性または端末別性能が変わる。実機比較と明示的な速度優先オプションなしに既定値へ導入しない。
+  - 端末側ではAC接続、Windowsの高性能寄り電源モード、Edgeのハードウェアアクセラレーション有効、Surface/Windows Update経由のGPUドライバー更新、GPU負荷の高いアプリ終了を試せる。ただしアプリは特定端末の設定変更を自動実行しない。
+- **今後の再調査条件**:
+  - 同じ端末・同じ素材・同じ設定で、`effectiveRenderFps`またはbackpressure合計時間が本基準よりさらに悪化した場合に再調査する。まずencoder config、queue 90→30の各停止時間、outputGap、drop、tail fill、media remount、encoder closeを比較する。
+  - 速度改善を実装する場合は、hardware / software encoderを同一端末で複数回測定し、同一30fps・解像度・bitrateで完成MP4の全フレーム、A/V尺、冒頭・境界・後半、シーク性まで比較してから選択する。
+
+### 13-197. 再生中にトランジション設定を開く・変更する前に通常プレビューを一時停止する
+
+- **ファイル**: `src/components/TurtleVideo.tsx`, `src/components/sections/ClipsSection.tsx`, `src/constants/sectionHelp.ts`, `src/test/clipsSectionPicker.test.tsx`
+- **対象 flavor**: クリップ間トランジションを提供するstandard（Android / PC）の通常プレビューのみ。apple-safari、standard export、トランジション描画・音声合成・保存形式は変更しない。
+- **問題**: 通常プレビュー再生中に「トランジション」を開いてディゾルブ等を設定すると、プレビューが止まらないまま完全な黒画面になり得た。
+- **根本原因**:
+  - `ClipsSection` のトランジション操作だけが `useMediaStore.updateMediaItem()` を直接呼び、`TurtleVideo` の `pausePreviewBeforeEdit()` を通っていなかった。
+  - ディゾルブは重なり時間ぶん `totalDuration` と `timelineRanges` を変える。旧境界で進行中のrequestAnimationFrameループへ新しい区間を同時反映すると、active clipと参照mediaの対応が一時的に外れ、描画対象のない黒フレームが継続し得る。
+- **対策**:
+  - `ClipsSection` に `onBeforeTransitionEdit` を渡し、トランジション設定を開く直前に既存の `pausePreviewBeforeEdit('edit-clip-transition')` を実行する。
+  - 設定パネルを開いたまま再生を再開する経路もあるため、「なし」・種類・時間の各変更直前にも同じ停止処理を実行する。閉じるだけの操作では停止しない。
+  - 停止後のstore更新、ディゾルブのオーバーラップ計算、フェード、プレビュー描画、export描画は従来実装を維持する。
+- **守る不変条件**:
+  - タイムライン境界や総尺を変更する単発操作は、進行中の通常プレビューループを止めてから更新する。トランジションUIからstoreを直接更新する場合もこの編集前フックを迂回しない。
+  - 音量など連続値のリアルタイム調整へ一律に停止処理を広げない。13-172〜13-174のスライダー操作方針を維持する。
+  - ディゾルブは重なり時間ぶん総尺を短縮し、フェードは総尺を変えない。コメント、ヘルプ、タイムライン実装をこの規約と一致させる。
+- **自動回帰**: 設定を開く時、種類を選ぶ時、時間を変える時に編集前停止を要求する2ケースを追加。対象76テスト、全1,344テスト、`npm run typecheck`、`npm run build`が成功。
+
+### 13-198. 実機再確認で周期停止の改善を確認し、export最終診断を実ファイル基準へ揃える
+
+- **ファイル**: `src/flavors/standard/export/exportEngine.ts`, `src/flavors/apple-safari/export/exportEngine.ts`
+- **追加実機確認（2026-08-11 / Surface / Edge 151 / 24fps素材2本 / HD 30fps出力 / 19.51秒）**:
+  - 3回連続exportのbackpressureは0回 / 0回 / 1回（2.786秒）。13-196時点の1回 / 4回 / 4回から大幅改善し、周期的な停止は再現しなかった。
+  - 3回目も586投入=586出力、distinct 586、outputGap=0、重複投入0、末尾補完0、drop0、A/V/container差0ms。encoder closeとmedia remount（41ms）も正常。
+  - 添付1回目・3回目を全586フレーム解析し、黒区間・0.1秒以上のfreezeは0件。両者のフレーム差分統計はほぼ同じで、音声PCM hashも一致した。
+  - 24fps素材を固定30fpsへ出すため孤立した同一内容フレームは不可避だが、長い停止や累積ずれではない。以前差し戻した素材fps可変化は再導入しない。
+- **判断**:
+  - 3回目の単発2.786秒待ちはVideoEncoderの一時的な処理性能差。品質安全弁が正しく働き出力に焼き付いていないため、queue 30/90、bitrate、30fps、backpressure同期を変更しない。
+  - 速度目的の追加変更は品質と引き換えになるため実施しない。
+- **診断修正**:
+  - standardで誤ってiOS Safari向けと表示していたCanvas直接キャプチャログをstandard表記へ修正。
+  - `[DIAG-9]`の`fileSizeBytes`をcover art追加後のBlobサイズへ変更し、追加前サイズは`muxedFileSizeBytes`、適用有無は`coverArtInjected`へ分離。出力バイト列やencode順は変更しない。
+- **自動回帰**: export関連100件、全1,344件、typecheck、build成功。ESLint新規errorなし。

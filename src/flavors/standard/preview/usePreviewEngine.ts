@@ -446,6 +446,20 @@ export function isActiveVideoUndrawableForStall(input: {
 }
 
 /**
+ * export 後の decoder guard により play() を抑止すべきかを判定する。
+ * guard はプレビュー保護専用で、次の export では preflight 済み要素の再生を妨げない。
+ */
+export function shouldSuppressVideoPlayForPostExportPreview(input: {
+  isExporting: boolean;
+  exportRanSinceLastPreview: boolean;
+  readyState: number;
+}): boolean {
+  return !input.isExporting
+    && input.exportRanSinceLastPreview
+    && input.readyState < MIN_VIDEO_READY_STATE_FOR_CURRENT_FRAME;
+}
+
+/**
  * 再生中 active video のデコード停止を検知し、load() による decoder リセットで復旧すべきか判定する純ロジック。
  *
  * 症状（Issue #209 / エクスポート後プレビュー）:
@@ -2576,10 +2590,11 @@ export function usePreviewEngine({
                   && !hasExportPlayFailure
                   && !isVideoSeeking
                   && !suppressPlayAfterHardReset
-                  && !(
-                    exportRanSinceLastPreviewRef.current
-                    && videoEl.readyState < MIN_VIDEO_READY_STATE_FOR_CURRENT_FRAME
-                  );
+                  && !shouldSuppressVideoPlayForPostExportPreview({
+                    isExporting: _isExporting,
+                    exportRanSinceLastPreview: exportRanSinceLastPreviewRef.current,
+                    readyState: videoEl.readyState,
+                  });
                 if (canRequestPlay) {
                   const canPlayAndroidPreviewActiveVideoAfterDraw =
                     isAndroidPreviewPlayback
@@ -3242,8 +3257,8 @@ export function usePreviewEngine({
         const exportFrameTiming = (_isExporting && exportDurationAlignment && exportFrameIndex !== null && exportFrameIndex < exportDurationAlignment.frameCount)
           ? getExportFrameTiming(exportDurationAlignment, FPS, exportFrameIndex)
           : null;
-        // === クリップ間トランジション描画（standard 限定機能・タイムライン長は不変） ===
-        // ディゾルブ: 現クリップの終端 d 秒で次クリップのフレームを重ねる
+        // === クリップ間トランジション描画（standard 限定機能） ===
+        // ディゾルブ: 前後クリップを d 秒重ね、そのぶん短縮された timelineRanges 上で描画する
         // フェード(黒/白): 境界の前後 d/2 秒で色板をディップさせる
         if (activeId) {
           const transitionActiveIndex = currentItems.findIndex((item) => item.id === activeId);

@@ -51,6 +51,12 @@ import {
   resolveVideoEncoderConfig,
   buildBaselineVideoEncoderConfig,
 } from '../../../utils/videoEncoderConfig';
+import {
+  closeWebCodecsEncoderSafely,
+  releaseOwnedWebCodecsEncoders,
+  runVideoThenAudioEncoderPhases,
+  type OwnedWebCodecsEncoders,
+} from '../../../utils/webCodecsEncoderLifecycle';
 import type {
   ExportAudioSources,
   ExportCancelReason,
@@ -102,6 +108,9 @@ function durationUsToSampleCount(durationUs: number, sampleRate: number): number
 // 1ms を超える audio / video / container の尺差は Teams 投稿後の速度異常再発リスクが高いため、
 // export 完了前に明示的に検出する。
 const DURATION_DIFF_THRESHOLD_US = 1000;
+// output callback 内の高頻度ログは映像開始前でも音声排出そのものを遅らせるため、
+// 進捗を追える粒度を保ちながら main thread への負荷を抑える。
+const AUDIO_ENCODER_PROGRESS_LOG_INTERVAL = 500;
 export function getAudioDecodeCacheKey(file: File): string {
   return [file.name, file.size, file.lastModified, file.type].join(':');
 }
@@ -971,9 +980,9 @@ async function offlineRenderAudio(
     // エンドロール区間の BGM フェードアウト（BGM クリップのみ・ナレーションは対象外）。
     // プレビューの resolveBgmEndrollFadeGain と同じ区間・同じ線形カーブで揃える。
     if (
-      endrollBgmFadeStart !== null
-      && isBgmClipId(clip.id)
-      && clipStart + playDuration > endrollBgmFadeStart
+      endrollBgmFadeStart !== null &&
+      isBgmClipId(clip.id) &&
+      clipStart + playDuration > endrollBgmFadeStart
     ) {
       const fadeStart = Math.max(clipStart, endrollBgmFadeStart);
       gain.gain.setValueAtTime(clipVol, fadeStart);
@@ -1321,6 +1330,9 @@ export function createUseExport(config: UseExportRuntimeConfig) {
     // 成功・中断・失敗・unmount のいずれの終了経路でも必ず stop してプレビューへ残さない。
     // ref に保持することで、値を宣言した内側スコープ外（stopExport / 終端 finally）からも解放できる。
     const canvasCaptureStreamRef = useRef<MediaStream | null>(null);
+    // WebCodecs encoder は codec system resources と output callback（muxer を参照）を保持する。
+    // GC 任せにすると完了済みセッションが次回 export と競合し得るため、全終了経路で明示解放する。
+    const activeWebCodecsEncodersRef = useRef<OwnedWebCodecsEncoders | null>(null);
     const completionRequestedRef = useRef(false);
     const silentAbortRef = useRef(false);
     const finalizeRequestedRef = useRef(false);
@@ -1341,6 +1353,31 @@ export function createUseExport(config: UseExportRuntimeConfig) {
       canvasCaptureStreamRef.current = null;
       stopCanvasCaptureStream(stream);
     }, []);
+
+    const releaseWebCodecsEncoders = useCallback(
+      (
+        reason: 'stop-request' | 'stale-before-create' | 'session-finally',
+        expectedSessionId?: string
+      ) => {
+        const result = releaseOwnedWebCodecsEncoders(
+          activeWebCodecsEncodersRef.current,
+          expectedSessionId
+        );
+        if (result.status !== 'released') return;
+
+        // close 中の再入や別 cleanup から同じ encoder を触らないよう、ref も同じ同期処理で空にする。
+        activeWebCodecsEncodersRef.current = result.active;
+        useLogStore.getState().info('RENDER', '[DIAG-ENCODER-LIFECYCLE] WebCodecs encoderを解放', {
+          exportSessionId: result.exportSessionId,
+          reason,
+          videoCloseStatus: result.videoResult.status,
+          audioCloseStatus: result.audioResult.status,
+          videoCloseError: result.videoResult.status === 'failed' ? result.videoResult.error : null,
+          audioCloseError: result.audioResult.status === 'failed' ? result.audioResult.error : null,
+        });
+      },
+      []
+    );
 
     const updatePreparationStep = useCallback(
       (audioSources: ExportAudioSources | undefined, step: ExportPreparationStep) => {
@@ -1409,11 +1446,14 @@ export function createUseExport(config: UseExportRuntimeConfig) {
           audioReaderRef.current.cancel().catch(() => {});
           audioReaderRef.current = null;
         }
+        // abort 後に codec を即時解放し、停止した export の hardware/software encoder を
+        // 次回 export へ持ち越さない。後続 finally から再度呼ばれても冪等。
+        releaseWebCodecsEncoders('stop-request');
         // 中断時は Canvas キャプチャトラックを即時停止し、共有プレビュー Canvas への残留を防ぐ。
         releaseCanvasCaptureStream();
         setIsProcessing(false);
       },
-      [exportUrl, releaseCanvasCaptureStream]
+      [exportUrl, releaseCanvasCaptureStream, releaseWebCodecsEncoders]
     );
 
     // 正常終了要求（abortではなく、読み取りループを自然終了させる）
@@ -2093,6 +2133,9 @@ export function createUseExport(config: UseExportRuntimeConfig) {
           let videoEncoderOutputFrames = 0;
           let muxedAudioEndUs = 0;
           let finalAudioInputSamples = 0;
+          // 正常なら前セッションの finally で空だが、ブラウザイベント順の例外で残っていても
+          // 新しい codec セッションを作る前に必ず解放する。
+          releaseWebCodecsEncoders('stale-before-create');
           const videoEncoder = new VideoEncoder({
             output: (chunk, meta) => {
               muxer.addVideoChunk(chunk, meta);
@@ -2111,12 +2154,18 @@ export function createUseExport(config: UseExportRuntimeConfig) {
               console.error('VideoEncoder error:', e);
             },
           });
+          activeWebCodecsEncodersRef.current = {
+            exportSessionId,
+            videoEncoder,
+            audioEncoder: null,
+          };
           // エンコーダ設定は「対応していれば軽い方を使う」方式で決める。
           // prefer-hardware が通れば H.264 圧縮が専用エンコーダに載り CPU 負荷が下がる。
           // 未対応環境では現行と同一の baseline へ落ちるため挙動は変わらない。
           // ※フレーム供給の駆動方式（壁時計 dilation / backpressure）には触れない。
-          // ※latencyMode は指定しない。内部バッファリングは encodeQueueSize の
-          //   信頼性を損ない backpressure 検知を遅らせるため（13-169 / 13-116）。
+          // ※WebCodecs 仕様の latencyMode 既定値は quality。対応環境では realtime を
+          //   明示して 30fps を出力期限として扱わせ、内部滞留を抑える。未対応時は
+          //   従来候補へ段階フォールバックする（13-169 / 13-116）。
           const resolvedEncoderConfig = await resolveVideoEncoderConfig({
             width,
             height,
@@ -2128,6 +2177,7 @@ export function createUseExport(config: UseExportRuntimeConfig) {
             variant: resolvedEncoderConfig.variant,
             negotiated: resolvedEncoderConfig.negotiated,
             hardwareAcceleration: resolvedEncoderConfig.config.hardwareAcceleration ?? 'unset',
+            latencyMode: resolvedEncoderConfig.config.latencyMode ?? 'quality-default',
           });
           try {
             videoEncoder.configure(resolvedEncoderConfig.config);
@@ -2144,7 +2194,7 @@ export function createUseExport(config: UseExportRuntimeConfig) {
                 height,
                 bitrate: exportVideoBitrate,
                 framerate: FPS,
-              }),
+              })
             );
           }
           const noteVideoFrameSubmitted = () => {
@@ -2169,7 +2219,7 @@ export function createUseExport(config: UseExportRuntimeConfig) {
             output: (chunk, meta) => {
               audioEncoderOutputChunks++;
               audioEncoderOutputBytes += chunk.byteLength;
-              // [DIAG-ENC-OUT] 初回出力とその後10チャンクごとにログ
+              // [DIAG-ENC-OUT] 初回出力と一定間隔でログ
               if (audioEncoderOutputChunks === 1) {
                 useLogStore
                   .getState()
@@ -2187,7 +2237,7 @@ export function createUseExport(config: UseExportRuntimeConfig) {
                         }
                       : null,
                   });
-              } else if (audioEncoderOutputChunks % 50 === 0) {
+              } else if (audioEncoderOutputChunks % AUDIO_ENCODER_PROGRESS_LOG_INTERVAL === 0) {
                 useLogStore
                   .getState()
                   .info(
@@ -2267,6 +2317,14 @@ export function createUseExport(config: UseExportRuntimeConfig) {
               console.error('AudioEncoder error:', e);
             },
           });
+          const activeEncoders = activeWebCodecsEncodersRef.current;
+          if (activeEncoders?.exportSessionId === exportSessionId) {
+            activeEncoders.audioEncoder = audioEncoder;
+          } else {
+            // setup 中に stop/supersede された場合は、新たに作った AudioEncoder も残さない。
+            closeWebCodecsEncoderSafely(audioEncoder);
+            throw new DOMException('Aborted', 'AbortError');
+          }
           const audioEncoderConfig = {
             codec: 'mp4a.40.2' as const, // AAC-LC
             sampleRate: audioContext.sampleRate,
@@ -2288,6 +2346,7 @@ export function createUseExport(config: UseExportRuntimeConfig) {
 
           // === 条件付き: OfflineAudioContext による音声プリレンダリング ===
           let offlineAudioDone = false;
+          let deferredPreRenderedAudio: AudioBuffer | null = null;
           const shouldPreRenderAudio = shouldUseOfflineAudioPreRender({
             hasAudioSources: !!audioSources,
             isIosSafari,
@@ -2295,39 +2354,19 @@ export function createUseExport(config: UseExportRuntimeConfig) {
           if (shouldPreRenderAudio && audioSources) {
             const renderedAudio = await ensurePreRenderedAudioBuffer('required');
             if (renderedAudio && !signal.aborted) {
-              useLogStore.getState().info('RENDER', '[DIAG-4] feed開始前 AudioEncoder状態', {
-                state: audioEncoder.state,
-                queueSize: audioEncoder.encodeQueueSize,
-                outputChunksSoFar: audioEncoderOutputChunks,
-              });
-              const audioFeedResult = feedPreRenderedAudio(
-                renderedAudio,
-                audioEncoder,
-                signal,
-                exportDurationUs
-              );
-              finalAudioInputSamples = Math.max(
-                finalAudioInputSamples,
-                audioFeedResult.encodedSamples
-              );
-              useLogStore.getState().info('RENDER', '[DIAG-5] feed完了後 AudioEncoder状態', {
-                state: audioEncoder.state,
-                queueSize: audioEncoder.encodeQueueSize,
-                outputChunksAfterFeed: audioEncoderOutputChunks,
-                encodedInputChunks: audioFeedResult.encodedChunks,
-                encodedInputSamples: audioFeedResult.encodedSamples,
-                trimmedInputSamples: audioFeedResult.trimmedSamples,
-              });
+              // 音声と映像を同時にencodeすると codec資源とoutput callbackが競合する。
+              // 一方、音声を先にflushすると configured済みVideoEncoderが数秒idleになり、
+              // Surface Laptop実機では映像開始後のbackpressureが大幅に増えた。
+              // bufferの準備だけ先に済ませ、映像を完全排出してから音声を直列encodeする。
+              deferredPreRenderedAudio = renderedAudio;
               offlineAudioDone = true;
-              useLogStore
-                .getState()
-                .info('RENDER', '[DIAG-5b] iOS Safari: 音声プリレンダリング＆エンコード完了', {
-                  encodedChunks: audioFeedResult.encodedChunks,
-                  audioEncoderOutputChunks,
-                  audioEncoderOutputBytes,
-                  finalAudioInputSamples,
-                  offlineAudioDone,
-                });
+              useLogStore.getState().info('RENDER', 'standard.export.audioPreRenderDeferred', {
+                sampleRate: renderedAudio.sampleRate,
+                numberOfChannels: renderedAudio.numberOfChannels,
+                sampleCount: renderedAudio.length,
+                durationSec: Number(renderedAudio.duration.toFixed(3)),
+                encodePhase: 'after-video',
+              });
             } else if (!signal.aborted) {
               useLogStore
                 .getState()
@@ -2478,7 +2517,10 @@ export function createUseExport(config: UseExportRuntimeConfig) {
               expectedVideoFrames,
             });
           } else {
-            useLogStore.getState().info('RENDER', 'iOS Safari向けにCanvas直接キャプチャを使用');
+            useLogStore.getState().info('RENDER', 'standard export: Canvas直接キャプチャを使用', {
+              captureMode: 'manual-canvas',
+              reason: useManualCanvasFrames ? 'manual-canvas-selected' : 'track-processor-unavailable',
+            });
           }
 
           if (
@@ -2659,6 +2701,10 @@ export function createUseExport(config: UseExportRuntimeConfig) {
             audioSources?.mediaItems.some((item) => item.type === 'video') ?? false;
           let isVideoBackpressurePaused = false;
           let backpressureDroppedFrames = 0;
+          let backpressurePauseCount = 0;
+          let backpressureTotalPausedMs = 0;
+          let backpressureMaxPausedMs = 0;
+          let backpressurePauseStartedAtMs: number | null = null;
           let lastBackpressureLogAtMs = 0;
           // 【#215 再発調査】完了要求後に「描かずに」複製して尺を埋めた枚数。
           // 後半が静止する症状はここが大きくなる。
@@ -2694,7 +2740,17 @@ export function createUseExport(config: UseExportRuntimeConfig) {
 
           const setVideoBackpressurePaused = (paused: boolean) => {
             if (!hasTimelineVideo || isVideoBackpressurePaused === paused) return;
+            const pressureNowMs = performance.now();
             isVideoBackpressurePaused = paused;
+            if (paused) {
+              backpressurePauseCount += 1;
+              backpressurePauseStartedAtMs = pressureNowMs;
+            } else if (backpressurePauseStartedAtMs !== null) {
+              const pausedDurationMs = Math.max(0, pressureNowMs - backpressurePauseStartedAtMs);
+              backpressureTotalPausedMs += pausedDurationMs;
+              backpressureMaxPausedMs = Math.max(backpressureMaxPausedMs, pausedDurationMs);
+              backpressurePauseStartedAtMs = null;
+            }
             try {
               audioSources?.onVideoEncoderBackpressureChange?.(paused);
             } catch (error) {
@@ -3144,6 +3200,70 @@ export function createUseExport(config: UseExportRuntimeConfig) {
             scriptProcessorSource = null;
           }
 
+          const renderedAudioForDeferredEncode = deferredPreRenderedAudio;
+          if (!signal.aborted && renderedAudioForDeferredEncode) {
+            // プリレンダリング音声パスは映像を先に完全排出する。
+            // これによりVideoEncoderをconfigure直後から連続稼働させ、映像encode中は
+            // AudioEncoderのoutput callbackやmuxer追加処理を一切走らせない。
+            const videoDrainStartedAtMs = performance.now();
+            let audioDrainStartedAtMs = videoDrainStartedAtMs;
+            const audioFeedResult = await runVideoThenAudioEncoderPhases(
+              videoEncoder,
+              audioEncoder,
+              signal,
+              () => {
+                useLogStore.getState().info('RENDER', 'standard.export.videoPhaseDrained', {
+                  durationMs: Math.round(performance.now() - videoDrainStartedAtMs),
+                  submittedFrames: videoEncoderSubmittedFrames,
+                  outputFrames: videoEncoderOutputFrames,
+                  encodeQueueSize: videoEncoder.encodeQueueSize,
+                });
+                useLogStore.getState().info('RENDER', '[DIAG-4] feed開始前 AudioEncoder状態', {
+                  state: audioEncoder.state,
+                  queueSize: audioEncoder.encodeQueueSize,
+                  outputChunksSoFar: audioEncoderOutputChunks,
+                  encodePhase: 'after-video',
+                });
+                const result = feedPreRenderedAudio(
+                  renderedAudioForDeferredEncode,
+                  audioEncoder,
+                  signal,
+                  exportDurationUs
+                );
+                finalAudioInputSamples = Math.max(finalAudioInputSamples, result.encodedSamples);
+                useLogStore.getState().info('RENDER', '[DIAG-5] feed完了後 AudioEncoder状態', {
+                  state: audioEncoder.state,
+                  queueSize: audioEncoder.encodeQueueSize,
+                  outputChunksAfterFeed: audioEncoderOutputChunks,
+                  encodedInputChunks: result.encodedChunks,
+                  encodedInputSamples: result.encodedSamples,
+                  trimmedInputSamples: result.trimmedSamples,
+                  encodePhase: 'after-video',
+                });
+                audioDrainStartedAtMs = performance.now();
+                return result;
+              }
+            );
+            useLogStore.getState().info('RENDER', 'standard.export.audioPreRenderDrained', {
+              durationMs: Math.round(performance.now() - audioDrainStartedAtMs),
+              outputChunks: audioEncoderOutputChunks,
+              outputBytes: audioEncoderOutputBytes,
+              encodeQueueSize: audioEncoder.encodeQueueSize,
+              encodePhase: 'after-video',
+            });
+            useLogStore
+              .getState()
+              .info('RENDER', '[DIAG-5b] 音声プリレンダリング＆エンコード完了', {
+                encodedChunks: audioFeedResult.encodedChunks,
+                audioEncoderOutputChunks,
+                audioEncoderOutputBytes,
+                finalAudioInputSamples,
+                offlineAudioDone,
+                encodePhase: 'after-video',
+              });
+            deferredPreRenderedAudio = null;
+          }
+
           if (
             !signal.aborted &&
             audioSources &&
@@ -3201,6 +3321,28 @@ export function createUseExport(config: UseExportRuntimeConfig) {
           }
 
           updatePreparationStep(audioSources, 10);
+
+          const encoderPressurePayload = {
+            exportSessionId,
+            pauseCount: backpressurePauseCount,
+            totalPausedMs: Math.round(backpressureTotalPausedMs),
+            maxPausedMs: Math.round(backpressureMaxPausedMs),
+            highWaterMark: VIDEO_ENCODE_QUEUE_HARD_LIMIT,
+            lowWaterMark: VIDEO_ENCODE_QUEUE_SOFT_LIMIT,
+            encoderConfigVariant: resolvedEncoderConfig.variant,
+            latencyMode: resolvedEncoderConfig.config.latencyMode ?? 'quality-default',
+          };
+          if (backpressurePauseCount > 0) {
+            useLogStore
+              .getState()
+              .warn(
+                'RENDER',
+                '[DIAG-ENCODER-PRESSURE] VideoEncoder 処理待ちを検出',
+                encoderPressurePayload
+              );
+          } else {
+            logInfo('[DIAG-ENCODER-PRESSURE] VideoEncoder 処理待ちなし', encoderPressurePayload);
+          }
 
           // ============================================================
           // [DIAG-215] フレーム収支の診断（映像が止まる症状の原因切り分け）
@@ -3340,7 +3482,30 @@ export function createUseExport(config: UseExportRuntimeConfig) {
             offlineAudioDone,
           });
           await videoEncoder.flush();
-          useLogStore.getState().info('RENDER', '[DIAG-7b] VideoEncoder flush 完了');
+          const videoEncoderOutputGap = Math.max(
+            0,
+            videoEncoderSubmittedFrames - videoEncoderOutputFrames
+          );
+          const videoEncoderFlushPayload = {
+            submittedFrames: videoEncoderSubmittedFrames,
+            outputFrames: videoEncoderOutputFrames,
+            outputGap: videoEncoderOutputGap,
+            encoderConfigVariant: resolvedEncoderConfig.variant,
+            latencyMode: resolvedEncoderConfig.config.latencyMode ?? 'quality-default',
+          };
+          if (videoEncoderOutputGap > 0) {
+            useLogStore
+              .getState()
+              .warn(
+                'RENDER',
+                '[DIAG-7b] VideoEncoder 出力フレーム欠落を検出',
+                videoEncoderFlushPayload
+              );
+          } else {
+            useLogStore
+              .getState()
+              .info('RENDER', '[DIAG-7b] VideoEncoder flush 完了', videoEncoderFlushPayload);
+          }
           try {
             await audioEncoder.flush();
             useLogStore.getState().info('RENDER', '[DIAG-7c] AudioEncoder flush 完了', {
@@ -3416,6 +3581,20 @@ export function createUseExport(config: UseExportRuntimeConfig) {
           // バッファ取得とBlob作成
           const { buffer } = muxer.target;
           const muxDurationSummary = inspectMp4Durations(buffer);
+          const actualMuxFrameRate = muxDurationSummary?.videoFrameRate ?? null;
+          const frameRateDiff = actualMuxFrameRate === null
+            ? null
+            : Math.abs(actualMuxFrameRate - FPS);
+          const frameRatePayload = {
+            expectedFrameRate: FPS,
+            actualMuxFrameRate,
+            difference: frameRateDiff,
+          };
+          if (frameRateDiff !== null && frameRateDiff > 0.05) {
+            logWarn('[DIAG-FPS] mux後の代表FPSが固定30fpsと一致しません', frameRatePayload);
+          } else {
+            logInfo('[DIAG-FPS] mux後の固定30fps確認', frameRatePayload);
+          }
 
           // 解像度検証: エンコーダー / muxer には width / height を設定済みなので、
           // ここで「実ファイルの解像度が確実に食い違っている」場合だけ書き出しを失敗にする。
@@ -3553,8 +3732,10 @@ export function createUseExport(config: UseExportRuntimeConfig) {
             // [DIAG-9] エクスポート最終結果
             // ============================================================
             logInfo('[DIAG-9] エクスポート完了 最終結果', {
-              fileSizeBytes: buffer.byteLength,
-              fileSizeMB: (buffer.byteLength / 1024 / 1024).toFixed(2),
+              fileSizeBytes: blob.size,
+              fileSizeMB: (blob.size / 1024 / 1024).toFixed(2),
+              muxedFileSizeBytes: buffer.byteLength,
+              coverArtInjected: coverInject.injected,
               audioEncoderOutputChunks,
               audioEncoderOutputBytes,
               audioEncoderSkippedChunks,
@@ -3565,6 +3746,8 @@ export function createUseExport(config: UseExportRuntimeConfig) {
               muxedAudioEndUs,
               encodedVideoEndUs,
               exportDurationUs: Number.isFinite(exportDurationUs) ? exportDurationUs : null,
+              expectedFrameRate: FPS,
+              actualMuxFrameRate,
               audioDataPresent: audioEncoderOutputChunks > 0,
               offlineAudioDone,
             });
@@ -3710,7 +3893,9 @@ export function createUseExport(config: UseExportRuntimeConfig) {
               /* ignore */
             }
           }
-          // リソース解放などはGCに任せるが、明示的なcloseも可
+          // flush/finalize の成否にかかわらず codec system resources と muxer callback を解放する。
+          // exportSessionId を照合し、古い finally が新セッションを閉じる競合を防ぐ。
+          releaseWebCodecsEncoders('session-finally', exportSessionId);
           // controllerはstopExportでabort済み
           // ReaderのキャンセルもstopExportで実施済み
           abortControllerRef.current = null;
@@ -3738,7 +3923,13 @@ export function createUseExport(config: UseExportRuntimeConfig) {
           }
         }
       },
-      [completeExport, releaseCanvasCaptureStream, stopExport, updatePreparationStep]
+      [
+        completeExport,
+        releaseCanvasCaptureStream,
+        releaseWebCodecsEncoders,
+        stopExport,
+        updatePreparationStep,
+      ]
     );
 
     // エクスポートURLクリア
