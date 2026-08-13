@@ -9,7 +9,7 @@
 import type { MediaItem } from '../types';
 import { calculateTotalDurationWithTransitions } from './transitionTimeline';
 import { useLogStore } from '../stores/logStore';
-import { MAX_CANVAS_WIDTH } from '../constants';
+import { MAX_CANVAS_WIDTH, MIN_SCALE, MAX_SCALE } from '../constants';
 import {
   computeTimelineDurationFromSource,
   getVideoSourceClipDuration,
@@ -87,6 +87,35 @@ export async function createMediaItem(file: File): Promise<MediaItem> {
     thumbnailMode: isImage ? undefined : 'auto',
     thumbnailSourceTime: undefined,
   };
+}
+
+type MediaMuteSnapshot = Pick<MediaItem, 'type' | 'isMuted'>;
+
+/**
+ * 一括ミュートが有効か（既存動画が1本以上あり、すべてミュート）。
+ * 動画が無い場合は false。新規動画の既定はミュート解除のままにする。
+ */
+export function areAllExistingVideosMuted(
+  items: readonly MediaMuteSnapshot[],
+): boolean {
+  const videos = items.filter((item) => item.type === 'video');
+  return videos.length > 0 && videos.every((item) => Boolean(item.isMuted));
+}
+
+/**
+ * 一括ミュートが有効なとき、追加する動画へミュートを継承する。
+ * 画像は対象外。既存動画が無い／1本でも解除されている場合は追加アイテムを変えない。
+ */
+export function applyBulkMuteToAddedMediaItems<T extends MediaMuteSnapshot>(
+  existingItems: readonly MediaMuteSnapshot[],
+  addedItems: T[],
+): T[] {
+  if (!areAllExistingVideosMuted(existingItems)) {
+    return addedItems;
+  }
+  return addedItems.map((item) =>
+    item.type === 'video' && !item.isMuted ? { ...item, isMuted: true } : item,
+  );
 }
 
 /**
@@ -662,7 +691,7 @@ export function createPosterPreviewDataUrlFromCanvas(
  * @param max - 最大値
  * @returns 検証されたスケール値
  */
-export function validateScale(scale: number, min: number = 0.5, max: number = 3.0): number {
+export function validateScale(scale: number, min: number = MIN_SCALE, max: number = MAX_SCALE): number {
   if (isNaN(scale)) return 1.0;
   return Math.max(min, Math.min(max, scale));
 }
