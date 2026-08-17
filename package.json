@@ -1,6 +1,6 @@
 {
   "name": "turtle-video-playground",
-  "version": "6.0.2",
+  "version": "6.0.3",
   "type": "module",
   "description": "タートルビデオ動画編集",
   "scripts": {
