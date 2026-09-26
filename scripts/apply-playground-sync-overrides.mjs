@@ -104,6 +104,23 @@ async function main() {
       url: `https://github.com/${targetRepoSlug}/issues`,
     };
     data.homepage = `https://github.com/${targetRepoSlug}#readme`;
+
+    if (data.scripts) {
+      delete data.scripts['quality:gate'];
+      delete data.scripts['issue:create'];
+      delete data.scripts['skills:sync'];
+      delete data.scripts['skills:sync:windows'];
+      delete data.scripts['skills:sync:ubuntu'];
+      delete data.scripts['skills:install'];
+      delete data.scripts['skills:install:windows'];
+      delete data.scripts['skills:install:ubuntu'];
+      delete data.scripts['dev:media:setup'];
+      delete data.scripts['dev:media:setup:stt'];
+      delete data.scripts['dev:media:setup:stt:models'];
+      delete data.scripts['dev:media:analyze'];
+      delete data.scripts['dev:media:cleanup'];
+      delete data.scripts['dev:media:cleanup:keep-json'];
+    }
   });
 
   await updateJsonFile('package-lock.json', (data) => {
@@ -117,9 +134,6 @@ async function main() {
     const withTitle = text.replace(/^# .*$/m, `# ${targetAppTitle}`);
     return updateRepoSpecificText(withTitle);
   });
-
-  await updateTextFile('Docs/developer_guide.md', updateRepoSpecificText);
-  await updateTextFile('Docs/github_issue_workflow.md', updateRepoSpecificText);
 }
 
 main().catch((error) => {

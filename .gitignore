@@ -14,9 +14,7 @@ dist_test
 *.local
 
 # Editor directories and files
-.vscode/*
-!.vscode/extensions.json
-!.vscode/settings.json
+.vscode/
 .idea
 .DS_Store
 *.suo
@@ -25,14 +23,29 @@ dist_test
 *.sln
 *.sw?
 
+# AI Agent, Assistant & Tool configurations
+.agent/
+.agents/
+.claude/
+.codex/
+.tools/
+
+# Documentation & Specifications (not needed in Playground)
+Docs/
+spec.md
+AGENTS.md
+.bugfix-guard-preflight.md
+
+# Temporary and analysis files
+tmp/
+
+# Legacy prototype
+turtle_input.js
+
 # Environment variables
 .env
 .env.local
 .env.*.local
-
-# Documentation drafts (local only)
-Docs/AgentSkillsBlog.md
-Docs/blog/
 
 # Local developer-only media analysis environment
 .venv/

@@ -36,13 +36,25 @@ jobs:
       # git 履歴は混ぜず、ファイル内容だけを mirror する。
       - name: 同期元ファイルを mirror
         run: |
-          # この workflow 自身と、同期後に使う補助スクリプトは --delete で消さない。
+          # この workflow 自身と、同期後に使う補助スクリプト、.gitignore は --delete で消さない。
           rsync -a --delete \
             --exclude '.git' \
+            --exclude '.gitignore' \
             --exclude '.github/workflows/manual-sync-from-dev.yml' \
             --exclude '.github/workflows/deploy.yml' \
             --exclude 'scripts/apply-playground-sync-overrides.mjs' \
             ../source-repo/ ./
+
+      # 同期元からクローンされたファイルのうち、Playground で不要なものを削除する。
+      - name: 不要ファイルを削除
+        run: |
+          # AI エージェント設定、エディタ設定、ドキュメント、一時ファイル、外部ツール
+          rm -rf .agent .agents .claude .codex .vscode Docs tmp .tools
+          # GitHub テンプレート・スキル（workflows は残す）
+          rm -rf .github/ISSUE_TEMPLATE .github/skills .github/pull_request_template.md
+          # 開発・運用補助スクリプト、旧プロトタイプ、仕様・指示書・一時記録
+          rm -rf scripts/dev scripts/create-github-issue.mjs scripts/install-codex-skill.* scripts/sync-skills.* scripts/quality-gate.mjs
+          rm -f turtle_input.js spec.md AGENTS.md .bugfix-guard-preflight.md
 
       # rsync で上書きされた Playground 固有差分をここで戻す。
       - name: Playground 固有差分を再適用

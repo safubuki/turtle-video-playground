@@ -12,21 +12,7 @@
     "format": "prettier --write src/**/*.{ts,tsx}",
     "test": "vitest",
     "test:run": "vitest run",
-    "test:coverage": "vitest run --coverage",
-    "quality:gate": "node scripts/quality-gate.mjs",
-    "issue:create": "node scripts/create-github-issue.mjs",
-    "skills:sync": "node scripts/sync-skills.mjs",
-    "skills:sync:windows": "powershell -ExecutionPolicy Bypass -File ./scripts/sync-skills.ps1",
-    "skills:sync:ubuntu": "bash ./scripts/sync-skills.sh",
-    "skills:install": "node scripts/install-codex-skill.mjs",
-    "skills:install:windows": "powershell -ExecutionPolicy Bypass -File ./scripts/install-codex-skill.ps1",
-    "skills:install:ubuntu": "bash ./scripts/install-codex-skill.sh",
-    "dev:media:setup": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/setup-media-analysis-env.ps1",
-    "dev:media:setup:stt": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/setup-media-analysis-env.ps1 -WithStt",
-    "dev:media:setup:stt:models": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/setup-media-analysis-env.ps1 -WithStt -PrefetchSttModels -SttModels tiny,small",
-    "dev:media:analyze": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/run-media-analysis.ps1",
-    "dev:media:cleanup": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/cleanup-media-analysis-artifacts.ps1 -Mode all",
-    "dev:media:cleanup:keep-json": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/cleanup-media-analysis-artifacts.ps1 -Mode keep-json"
+    "test:coverage": "vitest run --coverage"
   },
   "repository": {
     "type": "git",
